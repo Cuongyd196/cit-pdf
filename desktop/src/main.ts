@@ -29,7 +29,8 @@ import {
   type ModuleProgress,
   type ModuleStatus,
   type OpenedFile,
-  type PrinterInfo,
+  type PrinterCapabilities,
+  PrinterInfo,
   type PrintDuplexMode,
   type PrintPaperSize,
   type PrintRequest,
@@ -1013,6 +1014,63 @@ ipcMain.handle(
   }
 );
 
+const printerCapabilities = new Map<string, PrinterCapabilities>();
+
+// Read from the driver in a process of its own: one that cannot reach its
+// printer may take most of a minute to answer.
+ipcMain.handle(
+  IPC_CHANNELS.PRINTER_CAPABILITIES,
+  async (event, deviceName: unknown): Promise<PrinterCapabilities | null> => {
+    if (process.platform !== 'win32' || typeof deviceName !== 'string') {
+      return null;
+    }
+    const known = printerCapabilities.get(deviceName);
+    if (known) return known;
+    const printers = await event.sender.getPrintersAsync();
+    if (!printers.some((p) => p.name === deviceName)) return null;
+    const script = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Drawing
+$s = New-Object System.Drawing.Printing.PrinterSettings
+$s.PrinterName = $env:CIT_PRINT_PRINTER
+if (-not $s.IsValid) { exit 1 }
+@{
+  duplex = $s.CanDuplex
+  color = $s.SupportsColor
+  papers = @($s.PaperSizes | ForEach-Object { @{ name = $_.PaperName; width = $_.Width * 0.72; height = $_.Height * 0.72 } })
+} | ConvertTo-Json -Depth 4 -Compress`;
+    return new Promise((resolve) => {
+      execFile(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-EncodedCommand',
+          Buffer.from(script, 'utf16le').toString('base64'),
+        ],
+        {
+          timeout: 60_000,
+          windowsHide: true,
+          encoding: 'utf8',
+          env: { ...process.env, CIT_PRINT_PRINTER: deviceName },
+        },
+        (error, out) => {
+          try {
+            if (error) throw error;
+            const read = JSON.parse(out) as PrinterCapabilities;
+            printerCapabilities.set(deviceName, read);
+            resolve(read);
+          } catch (e) {
+            console.warn('[Main] Could not ask the printer:', e);
+            resolve(null);
+          }
+        }
+      );
+    });
+  }
+);
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -1166,6 +1224,8 @@ async function printPdfViaWindowsShell(file: string): Promise<boolean> {
 
 interface VectorPrintOptions {
   deviceName: string;
+  /** Microns, for a paper Chromium has no name for. */
+  customPaper: { width: number; height: number } | null;
   copies: number;
   paperSize: PrintPaperSize;
   landscape: boolean;
@@ -1471,7 +1531,12 @@ async function printPdfVector(
 
     if (options.dryRunPath) {
       const pdf = await win.webContents.printToPDF({
-        pageSize: options.paperSize,
+        pageSize: options.customPaper
+          ? {
+              width: options.customPaper.width / 25400,
+              height: options.customPaper.height / 25400,
+            }
+          : options.paperSize,
         landscape: options.landscape,
         margins: { top: 0, bottom: 0, left: 0, right: 0 },
       });
@@ -1503,7 +1568,7 @@ async function printPdfVector(
           deviceName: silent ? options.deviceName : '',
           copies: options.copies,
           collate: options.collate,
-          pageSize: options.paperSize,
+          pageSize: options.customPaper ?? options.paperSize,
           landscape: options.landscape,
           duplexMode: options.duplexMode,
           color: options.color,
@@ -1538,6 +1603,20 @@ async function printPdfVector(
     } else if (keepTemp) deletePrintTempLater(file);
     else fs.promises.rm(file, { force: true }).catch(() => {});
   }
+}
+
+/** A paper size from the renderer, in points: 2.5 cm to 2 m a side. */
+function customPaperMicrons(
+  value: unknown
+): { width: number; height: number } | null {
+  if (!value || typeof value !== 'object') return null;
+  const { width, height } = value as Record<string, unknown>;
+  const microns = (points: unknown) =>
+    Math.round((Number(points) / 72) * 25400);
+  const size = { width: microns(width), height: microns(height) };
+  return [size.width, size.height].every((v) => v >= 25_000 && v <= 2_000_000)
+    ? size
+    : null;
 }
 
 ipcMain.handle(
@@ -1577,6 +1656,7 @@ ipcMain.handle(
         deviceName: request.deviceName,
         copies,
         paperSize,
+        customPaper: customPaperMicrons(request.customPaper),
         landscape,
         duplexMode,
         color,

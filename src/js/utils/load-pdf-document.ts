@@ -1,8 +1,11 @@
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, ParseSpeeds } from 'pdf-lib';
 import { initializeQpdf } from './helpers.js';
 
 type LoadOptions = Parameters<typeof PDFDocument.load>[1];
 type PDFDocumentInstance = Awaited<ReturnType<typeof PDFDocument.load>>;
+
+/** From here on the repair pass costs many seconds and copies in memory. */
+const LARGE_BYTES = 32 * 1024 * 1024;
 
 async function repairPdfBytes(pdf: Uint8Array): Promise<Uint8Array | null> {
   try {
@@ -51,6 +54,21 @@ export async function loadPdfDocument(
   };
 
   const inputBytes = pdf instanceof Uint8Array ? pdf : new Uint8Array(pdf);
+
+  // A large file in good order is loaded as it is.
+  if (inputBytes.length >= LARGE_BYTES) {
+    try {
+      const doc = await PDFDocument.load(inputBytes, {
+        ...loadOpts,
+        throwOnInvalidObject: true,
+        parseSpeed: ParseSpeeds.Fastest,
+      });
+      if (!doc.isEncrypted && doc.getPageCount() > 0) return doc;
+    } catch (e) {
+      console.warn('[loadPdfDocument] Repairing the document first:', e);
+    }
+  }
+
   const repaired = await repairPdfBytes(inputBytes);
 
   if (repaired) {

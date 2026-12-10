@@ -638,6 +638,8 @@ function acceptsPdf(input: HTMLInputElement): boolean {
   return !accept || accept.includes('pdf');
 }
 
+const READ_BYTES = 8 * 1024 * 1024;
+
 /** A large file for the viewer, read in parts; null to load it whole. */
 async function largeFileSource(file: OpenedFile): Promise<FileSource | null> {
   const bridge = getBridge();
@@ -657,7 +659,16 @@ async function largeFileSource(file: OpenedFile): Promise<FileSource | null> {
           readOpenedRange(file.path, begin, end, now.mtimeMs),
       };
     },
-    readAll: () => bridge.readOpenedFile(file.path),
+    // In pieces: whole, it would be copied several times on the way.
+    readAll: async () => {
+      const now = await statOpenedFile(file.path);
+      const bytes = new Uint8Array(now.size);
+      for (let at = 0; at < bytes.length; at += READ_BYTES) {
+        const end = Math.min(at + READ_BYTES, bytes.length);
+        bytes.set(await readOpenedRange(file.path, at, end, now.mtimeMs), at);
+      }
+      return bytes;
+    },
   };
 }
 

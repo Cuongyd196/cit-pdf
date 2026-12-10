@@ -1,16 +1,58 @@
 /**
  * What the page grid does to a document: each takes the current bytes and
  * returns new ones, one history step. Pages are zero-based positions.
+ *
+ * A large document is edited in a worker, and where the change allows it
+ * comes back as the old bytes with a short update after them, so undo can
+ * share the memory (see EditHistory.push).
  */
-import { degrees } from 'pdf-lib';
 import { loadPdfDocument } from '../../utils/load-pdf-document.js';
+import { applyPageEdit, type PageEdit } from '../../utils/pdf-page-edit.js';
+import { LARGE_FILE_BYTES } from '../../logic/viewer-document.js';
+import { noteExtends } from './history.js';
 
-async function edit(
-  bytes: Uint8Array,
-  change: (doc: Awaited<ReturnType<typeof loadPdfDocument>>) => void
-): Promise<Uint8Array> {
+type WorkerAnswer = {
+  update?: Uint8Array;
+  whole?: Uint8Array;
+  error?: string;
+};
+
+function inWorker(bytes: Uint8Array, edit: PageEdit): Promise<WorkerAnswer> {
+  return new Promise<WorkerAnswer>((resolve, reject) => {
+    const worker = new Worker(
+      new URL('./page-ops.worker.ts', import.meta.url),
+      { type: 'module' }
+    );
+    const done = () => worker.terminate();
+    worker.onmessage = (e: MessageEvent<WorkerAnswer>) => {
+      done();
+      resolve(e.data);
+    };
+    worker.onerror = (e) => {
+      done();
+      reject(new Error(e.message));
+    };
+    worker.postMessage({ bytes, edit });
+  });
+}
+
+async function edit(bytes: Uint8Array, change: PageEdit): Promise<Uint8Array> {
+  if (bytes.length >= LARGE_FILE_BYTES) {
+    const answer = await inWorker(bytes, change).catch(
+      (e): WorkerAnswer => ({ error: String(e) })
+    );
+    if (answer.update) {
+      const out = new Uint8Array(bytes.length + answer.update.length);
+      out.set(bytes);
+      out.set(answer.update, bytes.length);
+      noteExtends(out, bytes);
+      return out;
+    }
+    if (answer.whole) return answer.whole;
+    console.warn('[Studio] Repairing the document first:', answer.error);
+  }
   const doc = await loadPdfDocument(bytes);
-  change(doc);
+  applyPageEdit(doc, change);
   return new Uint8Array(await doc.save());
 }
 
@@ -20,42 +62,22 @@ export function rotatePages(
   pages: number[],
   delta: number
 ): Promise<Uint8Array> {
-  return edit(bytes, (doc) => {
-    for (const index of pages) {
-      const page = doc.getPage(index);
-      const angle = (((page.getRotation().angle + delta) % 360) + 360) % 360;
-      page.setRotation(degrees(angle));
-    }
-  });
+  return edit(bytes, { op: 'rotate', pages, delta });
 }
 
 export function deletePages(
   bytes: Uint8Array,
   pages: number[]
 ): Promise<Uint8Array> {
-  return edit(bytes, (doc) => {
-    if (pages.length >= doc.getPageCount()) {
-      throw new Error('A document keeps at least one page');
-    }
-    for (const index of [...pages].sort((a, b) => b - a)) {
-      doc.removePage(index);
-    }
-  });
+  return edit(bytes, { op: 'delete', pages });
 }
 
-/**
- * Puts the pages in `order` (original positions). The same page objects
- * are moved, so links, form fields and annotations stay with them.
- */
+/** Puts the pages in `order` (original positions). */
 export function reorderPages(
   bytes: Uint8Array,
   order: number[]
 ): Promise<Uint8Array> {
-  return edit(bytes, (doc) => {
-    const pages = order.map((index) => doc.getPage(index));
-    for (let i = doc.getPageCount() - 1; i >= 0; i--) doc.removePage(i);
-    for (const page of pages) doc.addPage(page);
-  });
+  return edit(bytes, { op: 'reorder', order });
 }
 
 /** A blank page, the size of the page before it, at position `at`. */
@@ -63,19 +85,5 @@ export function insertBlankPage(
   bytes: Uint8Array,
   at: number
 ): Promise<Uint8Array> {
-  return edit(bytes, (doc) => {
-    const count = doc.getPageCount();
-    const model =
-      count > 0 ? doc.getPage(Math.min(Math.max(at - 1, 0), count - 1)) : null;
-    const { width, height } = model?.getSize() ?? {
-      width: 595.28,
-      height: 841.89,
-    };
-    const turned = model ? model.getRotation().angle % 180 !== 0 : false;
-    // A turned page shows its sides swapped; the new page looks the same.
-    doc.insertPage(
-      Math.min(at, count),
-      turned ? [height, width] : [width, height]
-    );
-  });
+  return edit(bytes, { op: 'blank', at });
 }

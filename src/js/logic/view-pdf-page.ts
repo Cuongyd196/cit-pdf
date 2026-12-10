@@ -23,6 +23,7 @@ import {
   VIEWER_PAGES_EVENT,
   fileSource,
   readInParts,
+  LARGE_FILE_BYTES,
   type FileReading,
 } from './viewer-document.js';
 
@@ -81,6 +82,8 @@ interface ViewerTab {
   iframe: HTMLIFrameElement;
   /** Set while the frame reads a large file in parts. */
   readParts: (() => Promise<FileReading>) | null;
+  /** Those parts come from the file on disk, not from edited bytes. */
+  fromDisk?: boolean;
   /** Studio changed the document and the change is not saved yet. */
   dirty?: boolean;
 }
@@ -225,7 +228,7 @@ function installDesktopPrint(tab: ViewerTab) {
         fontDocument,
         currentPage: app.page ?? 1,
         // Only while the tab still shows the file as it is on disk.
-        filePath: tab.readParts ? fileSource(tab.file)?.path : undefined,
+        filePath: tab.fromDisk ? fileSource(tab.file)?.path : undefined,
         systemPrint,
       })
     );
@@ -277,12 +280,22 @@ async function showBytes(file: File, bytes: Uint8Array): Promise<void> {
   if (!tab) return;
   const viewer = tab.iframe.contentWindow as ViewerWindow | null;
   const app = viewer?.PDFViewerApplication;
-  const blobUrl = URL.createObjectURL(
-    new Blob([bytes as BlobPart], { type: 'application/pdf' })
-  );
+  // Large: PDF.js reads from these bytes, instead of two more copies.
+  const inParts = bytes.length >= LARGE_FILE_BYTES;
+  const blobUrl = inParts
+    ? ''
+    : URL.createObjectURL(
+        new Blob([bytes as BlobPart], { type: 'application/pdf' })
+      );
   const old = tab.blobUrl;
   tab.blobUrl = blobUrl;
-  tab.readParts = null;
+  tab.fromDisk = false;
+  tab.readParts = inParts
+    ? async () => ({
+        size: bytes.length,
+        read: async (begin, end) => bytes.subarray(begin, end),
+      })
+    : null;
 
   if (!app?.open || !app.eventBus) {
     // Not loaded yet: start the frame over on the new bytes.
@@ -307,7 +320,8 @@ async function showBytes(file: File, bytes: Uint8Array): Promise<void> {
       { once: true }
     );
   });
-  await app.open({ url: blobUrl, originalUrl: file.name });
+  if (inParts) await openInParts(tab);
+  else await app.open({ url: blobUrl, originalUrl: file.name });
   await ready;
   URL.revokeObjectURL(old);
 }
@@ -466,7 +480,13 @@ function openFile(file: File) {
   iframe.className = 'pdf-view-frame';
   iframe.title = file.name;
   iframe.src = `${import.meta.env.BASE_URL}pdfjs-viewer/viewer.html?file=${encodeURIComponent(blobUrl)}`;
-  const tab: ViewerTab = { file, blobUrl, iframe, readParts };
+  const tab: ViewerTab = {
+    file,
+    blobUrl,
+    iframe,
+    readParts,
+    fromDisk: Boolean(readParts),
+  };
 
   iframe.addEventListener('load', () => {
     if (__DESKTOP__) installDesktopPrint(tab);

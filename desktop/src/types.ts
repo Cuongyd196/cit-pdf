@@ -76,6 +76,14 @@ export interface PrinterInfo {
   isDefault: boolean;
 }
 
+/** What a printer's driver says it can do. */
+export interface PrinterCapabilities {
+  /** Sizes in points, portrait. */
+  papers: Array<{ name: string; width: number; height: number }>;
+  duplex: boolean;
+  color: boolean;
+}
+
 export const PRINT_PAPER_SIZES = ['A3', 'A4', 'A5', 'Letter', 'Legal'] as const;
 export type PrintPaperSize = (typeof PRINT_PAPER_SIZES)[number];
 
@@ -86,6 +94,8 @@ export interface PrintRequest {
   deviceName: string;
   copies: number;
   paperSize: PrintPaperSize;
+  /** A paper of another size, in points, portrait; instead of paperSize. */
+  customPaper?: { width: number; height: number };
   landscape: boolean;
   duplexMode: PrintDuplexMode;
   color: boolean;
@@ -169,6 +179,7 @@ export const IPC_CHANNELS = {
   SHOW_SAVE_DIALOG: 'bento:show-save-dialog',
   LIST_PRINTERS: 'bento:list-printers',
   OPEN_PRINTER_PREFERENCES: 'bento:open-printer-preferences',
+  PRINTER_CAPABILITIES: 'bento:printer-capabilities',
   PRINT: 'bento:print',
   SET_LANGUAGE: 'bento:set-language',
   REGISTER_PICKED_FILE: 'bento:register-picked-file',

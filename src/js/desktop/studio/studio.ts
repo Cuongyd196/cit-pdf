@@ -11,7 +11,9 @@ import {
   VIEWER_PAGES_EVENT,
   fileBytes,
   fileSize as openedFileSize,
+  readInParts,
   setCloseGuard,
+  type FileReading,
   whenViewerDocuments,
   type ViewerDocuments,
 } from '../../logic/viewer-document.js';
@@ -54,6 +56,16 @@ export interface StudioApi {
   shownTool(): string | null;
   isEditing(): boolean;
   isBusy(): boolean;
+  /**
+   * The document on screen to read from, edits included, without loading a
+   * large file that has none. `version` changes when the content does.
+   */
+  view(): Promise<{
+    file: File;
+    version: object;
+    size: number;
+    open(): Promise<FileReading>;
+  } | null>;
   /** The tab on screen and its bytes as Studio has them, edits included. */
   current(): Promise<{ file: File; bytes: Uint8Array } | null>;
   /** One history step: `change` makes the new bytes from the current ones. */
@@ -194,6 +206,11 @@ function confirmDiscard(name: string): Promise<boolean> {
     stay.focus();
   });
 }
+
+const readingOf = (bytes: Uint8Array): FileReading => ({
+  size: bytes.length,
+  read: async (begin, end) => bytes.subarray(begin, end),
+});
 
 export async function initStudio(
   options: StudioOptions
@@ -872,6 +889,21 @@ export async function initStudio(
     shownTool: () => (drawer.hidden ? null : (tool?.id ?? null)),
     isEditing: () => Boolean(editing),
     isBusy: () => busy,
+    async view() {
+      const file = docs.active();
+      if (!file) return null;
+      const read = histories.has(file) ? null : readInParts(file);
+      if (read) {
+        return { file, version: file, size: openedFileSize(file), open: read };
+      }
+      const bytes = (await historyFor(file)).current;
+      return {
+        file,
+        version: bytes,
+        size: bytes.length,
+        open: async () => readingOf(bytes),
+      };
+    },
     async current() {
       const file = docs.active();
       if (!file) return null;

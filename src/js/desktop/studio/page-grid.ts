@@ -4,7 +4,7 @@
  * in a file manager), dragged to a new place, turned or removed. Every
  * change is one Studio step, so Ctrl+Z takes it back.
  */
-import type { PDFDocumentProxy } from 'pdfjs-dist';
+import { PDFDataRangeTransport, type PDFDocumentProxy } from 'pdfjs-dist';
 import '../../utils/setup-pdf-worker.js';
 import { getPDFDocument } from '../../utils/helpers.js';
 import { ds } from '../strings.js';
@@ -28,6 +28,10 @@ import {
 } from './page-ops.js';
 import { splitPdf } from '../../utils/pdf-operations.js';
 import type { StudioApi } from './studio.js';
+import {
+  LARGE_FILE_BYTES,
+  type FileReading,
+} from '../../logic/viewer-document.js';
 
 /** Thumbnail width in CSS pixels. */
 const THUMB_WIDTH = 150;
@@ -57,6 +61,28 @@ function make<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+/** Opens the document for thumbnails, a large one in parts. */
+async function openReading(reading: FileReading): Promise<PDFDocumentProxy> {
+  if (reading.size < LARGE_FILE_BYTES) {
+    const bytes = await reading.read(0, reading.size);
+    return getPDFDocument({ data: bytes.slice() }).promise;
+  }
+  class Parts extends PDFDataRangeTransport {
+    requestDataRange(begin: number, end: number) {
+      reading.read(begin, Math.min(end, reading.size)).then(
+        (chunk) => this.onDataRange(begin, chunk),
+        (e) => console.warn('[Page grid] Could not read the file:', e)
+      );
+    }
+  }
+  return getPDFDocument({
+    range: new Parts(reading.size, null),
+    rangeChunkSize: 64 * 1024,
+    disableStream: true,
+    disableAutoFetch: true,
+  }).promise;
+}
+
 export function initPageGrid(options: {
   container: HTMLElement;
   studio: StudioApi;
@@ -80,7 +106,8 @@ export function initPageGrid(options: {
   let selection: PageSelection = NO_SELECTION;
   let count = 0;
   let file: File | null = null;
-  let bytes: Uint8Array | null = null;
+  let version: object | null = null;
+  let large = false;
   let pdf: PDFDocumentProxy | null = null;
   // Bumped for each new set of bytes, so late renders of old pages stop.
   let generation = 0;
@@ -159,14 +186,15 @@ export function initPageGrid(options: {
   }
 
   /** Lays out one cell per page, sized before its picture is drawn. */
-  async function load(next: Uint8Array): Promise<void> {
+  async function load(next: object, reading: FileReading): Promise<void> {
     const gen = ++generation;
+    large = reading.size >= LARGE_FILE_BYTES;
     const old = pdf;
     pdf = null;
     void old?.destroy();
     let doc: PDFDocumentProxy;
     try {
-      doc = await getPDFDocument({ data: next.slice() }).promise;
+      doc = await openReading(reading);
     } catch (e) {
       console.error('[Page grid] Could not read the document:', e);
       note = { text: ds('studioFailed'), error: true };
@@ -178,7 +206,7 @@ export function initPageGrid(options: {
       return;
     }
     pdf = doc;
-    bytes = next;
+    version = next;
     count = doc.numPages;
     // Page shapes first, so the grid does not jump while pictures arrive.
     const shapes = await Promise.all(
@@ -212,13 +240,15 @@ export function initPageGrid(options: {
   /** Follows the tab on screen and the history, while shown. */
   async function refresh(): Promise<void> {
     if (!shown) return;
-    const current = await studio.current();
+    const current = await studio.view();
     if (!current) return;
     if (current.file !== file) {
       file = current.file;
       selection = NO_SELECTION;
     }
-    if (current.bytes !== bytes) await load(current.bytes);
+    if (current.version !== version) {
+      await load(current.version, await current.open());
+    }
   }
   studio.onChange(() => void refresh());
 
@@ -442,6 +472,13 @@ export function initPageGrid(options: {
       shown = false;
       host.classList.add('hidden');
       container.classList.remove('page-grid-open');
+      // A large document is not kept in memory for thumbnails out of sight.
+      if (large) {
+        generation++;
+        version = null;
+        void pdf?.destroy();
+        pdf = null;
+      }
     },
     visible: () => shown,
     selection: () => selection.pages,

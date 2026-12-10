@@ -18,10 +18,22 @@ import {
   getBridge,
   type PrintDuplexMode,
   type PrintPaperSize,
+  type PrinterCapabilities,
   type PrintRequest,
   type PrinterInfo,
 } from './bridge.js';
 import { parsePageRanges } from './print-ranges.js';
+import {
+  arrangePages,
+  planSheets,
+  sidesOf,
+  type Handling,
+  type LayoutOptions,
+  type PageSubset,
+  type Sheet,
+  type Sizing,
+} from './print-layout.js';
+import type { PrintContent, PrintJob } from './print-pdf.js';
 import { ds, type DesktopStringKey } from './strings.js';
 
 interface PdfViewport {
@@ -66,18 +78,30 @@ export interface PrintSource {
 }
 
 type Orientation = 'auto' | 'portrait' | 'landscape';
-type Scale = 'fit' | 'actual';
+/** 'manual': two-sided, the paper turned by hand. */
+type Sides = PrintDuplexMode | 'manual';
 type PageMode = 'all' | 'current' | 'custom';
 
-interface SavedSettings {
-  printer?: string;
-  paper?: PrintPaperSize;
-  duplex?: PrintDuplexMode;
+/** What is remembered for each printer. */
+interface PrinterSettings {
+  paper?: string;
+  duplex?: Sides;
   color?: boolean;
-  scale?: Scale;
+  scale?: Sizing;
+  percent?: number;
+  collate?: boolean;
+  reverse?: boolean;
+  backsReversed?: boolean;
+}
+
+/** The settings beside `printers` are those of earlier versions. */
+interface SavedSettings extends PrinterSettings {
+  printer?: string;
+  printers?: Record<string, PrinterSettings>;
 }
 
 const SETTINGS_KEY = 'cit:print-settings';
+const LAYOUT_FAILED = 'layout-failed';
 const DIALOG_ID = 'desktop-print-dialog';
 const PRINT_ROOT_ID = 'cit-print-root';
 const PRINT_STYLE_ID = 'cit-print-style';
@@ -96,7 +120,6 @@ const PAPER_POINTS: Record<PrintPaperSize, [number, number]> = {
 const MAX_PRINT_DPI = 600;
 const MIN_PRINT_DPI = 300;
 const PRINT_PIXEL_BUDGET = 200e6;
-const PREVIEW_SCALE = 1.5;
 const MAX_CANVAS_SIDE = 5000;
 
 const FIELD_CLASS =
@@ -146,9 +169,11 @@ function localizePrintError(message: string): string {
       ? 'printUnknownPrinter'
       : message === 'Printer did not answer'
         ? 'printNoAnswer'
-        : message === 'Print job failed' || message === 'Print job canceled'
-          ? 'printJobFailed'
-          : null;
+        : message === LAYOUT_FAILED
+          ? 'printLayoutFailed'
+          : message === 'Print job failed' || message === 'Print job canceled'
+            ? 'printJobFailed'
+            : null;
   return key ? ds(key) : message;
 }
 
@@ -214,6 +239,22 @@ function field(labelKey: DesktopStringKey, control: HTMLElement): HTMLElement {
   return wrapper;
 }
 
+function check(
+  labelKey: DesktopStringKey,
+  checked = false
+): { row: HTMLElement; input: HTMLInputElement } {
+  const row = el(
+    'label',
+    'flex cursor-pointer items-center gap-2 text-sm text-gray-300'
+  );
+  const input = el('input', 'h-4 w-4 flex-shrink-0');
+  input.type = 'checkbox';
+  input.checked = checked;
+  input.style.accentColor = 'var(--color-indigo-600)';
+  row.append(input, el('span', '', ds(labelKey)));
+  return { row, input };
+}
+
 function fillPrinterSelect(
   node: HTMLSelectElement,
   printers: PrinterInfo[],
@@ -253,14 +294,14 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     console.error('[Desktop] Could not list printers:', e);
   }
 
-  let defaultPaper: PrintPaperSize =
-    saved.paper && saved.paper in PAPER_POINTS ? saved.paper : 'A4';
+  const savedFor = (printer: string): PrinterSettings =>
+    saved.printers?.[printer] ?? (saved.printers ? {} : saved);
+
+  let defaultPaper: PrintPaperSize = 'A4';
   try {
     const first = await pdfDocument.getPage(1);
     const box = first.getViewport({ scale: 1 });
-    if (!(saved.paper && saved.paper in PAPER_POINTS)) {
-      defaultPaper = guessPaper(box.width, box.height);
-    }
+    defaultPaper = guessPaper(box.width, box.height);
   } catch {
     /* keep A4 */
   }
@@ -350,8 +391,18 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
   rangeError.textContent = ds('printPagesInvalid', { n: total });
   const pagesField = field('printPages', pagesSelect);
   pagesField.append(rangeInput, rangeError);
+  const subsetSelect = select<PageSubset>(
+    [
+      ['all', ds('printSubsetAll')],
+      ['odd', ds('printSubsetOdd')],
+      ['even', ds('printSubsetEven')],
+    ],
+    'all'
+  );
+  const reverse = check('printReverse');
+  const collate = check('printCollate', true);
 
-  const paperSelect = select<PrintPaperSize>(
+  const paperSelect = select<string>(
     (Object.keys(PAPER_POINTS) as PrintPaperSize[]).map((name) => [name, name]),
     defaultPaper
   );
@@ -363,27 +414,85 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     ],
     'auto'
   );
-  const scaleSelect = select<Scale>(
+  const scaleSelect = select<Sizing>(
     [
       ['fit', ds('printFit')],
       ['actual', ds('printActual')],
+      ['shrink', ds('printShrink')],
+      ['custom', ds('printCustomScale')],
     ],
-    saved.scale === 'actual' ? 'actual' : 'fit'
+    'fit'
   );
-  const duplexSelect = select<PrintDuplexMode>(
+  const numberInput = (value: number, min: number, max: number) => {
+    const input = el('input', FIELD_CLASS);
+    input.type = 'number';
+    input.min = String(min);
+    input.max = String(max);
+    input.value = String(value);
+    return input;
+  };
+  const numberOf = (input: HTMLInputElement): number =>
+    Math.min(
+      Number(input.max),
+      Math.max(Number(input.min), Number(input.value) || Number(input.min))
+    );
+  const percentInput = numberInput(100, 10, 400);
+  const handlingSelect = select<Handling>(
+    [
+      ['size', ds('printHandlingSize')],
+      ['multiple', ds('printHandlingMultiple')],
+      ['booklet', ds('printHandlingBooklet')],
+      ['poster', ds('printHandlingPoster')],
+    ],
+    'size'
+  );
+  const perSheetSelect = select(
+    ['2', '4', '6', '9', '16'].map((n): [string, string] => [n, n]),
+    '2'
+  );
+  const orderSelect = select<LayoutOptions['order']>(
+    [
+      ['rows', ds('printOrderRows')],
+      ['columns', ds('printOrderColumns')],
+    ],
+    'rows'
+  );
+  const border = check('printBorder');
+  const bindingSelect = select<LayoutOptions['binding']>(
+    [
+      ['left', ds('printBindingLeft')],
+      ['right', ds('printBindingRight')],
+    ],
+    'left'
+  );
+  const posterPercentInput = numberInput(200, 100, 1000);
+  const overlapInput = numberInput(10, 0, 50);
+  const cutMarks = check('printCutMarks', true);
+  const contentSelect = select<PrintContent>(
+    [
+      ['all', ds('printContentAll')],
+      ['document', ds('printContentDocument')],
+      ['stamps', ds('printContentStamps')],
+      ['forms', ds('printContentForms')],
+    ],
+    'all'
+  );
+  const duplexSelect = select<Sides>(
     [
       ['simplex', ds('printSimplex')],
       ['longEdge', ds('printLongEdge')],
       ['shortEdge', ds('printShortEdge')],
+      ['manual', ds('printManual')],
     ],
-    saved.duplex ?? 'simplex'
+    'simplex'
   );
+  const duplexNote = el('p', 'mt-1 hidden text-xs text-gray-400');
   const colorSelect = select<'color' | 'mono'>(
     [
       ['color', ds('printColorOn')],
       ['mono', ds('printColorOff')],
     ],
-    saved.color === false ? 'mono' : 'color'
+    'color'
   );
 
   const settings = el(
@@ -406,18 +515,49 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     row.append(a, b);
     return row;
   };
+  const percentField = field('printPercent', percentInput);
+  const sizeOptions = el('div', 'space-y-4');
+  sizeOptions.append(field('printScale', scaleSelect), percentField);
+  const multipleOptions = el('div', 'space-y-4');
+  multipleOptions.append(
+    twoColumns(
+      field('printPerSheet', perSheetSelect),
+      field('printOrder', orderSelect)
+    ),
+    border.row
+  );
+  const bookletOptions = field('printBinding', bindingSelect);
+  const posterOptions = el('div', 'space-y-4');
+  posterOptions.append(
+    twoColumns(
+      field('printPercent', posterPercentInput),
+      field('printOverlap', overlapInput)
+    ),
+    cutMarks.row
+  );
+  const sidesField = field('printSides', duplexSelect);
+  sidesField.append(duplexNote);
+
   settings.append(
     twoColumns(
       field('printCopies', copiesInput),
       field('printPaper', paperSelect)
     ),
+    collate.row,
     pagesField,
+    field('printSubset', subsetSelect),
+    reverse.row,
     twoColumns(
       field('printOrientation', orientationSelect),
       field('printColor', colorSelect)
     ),
-    field('printScale', scaleSelect),
-    field('printSides', duplexSelect)
+    field('printHandling', handlingSelect),
+    sizeOptions,
+    multipleOptions,
+    bookletOptions,
+    posterOptions,
+    sidesField,
+    field('printContent', contentSelect)
   );
 
   // Preview column
@@ -515,7 +655,45 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     } else {
       pages = Array.from({ length: total }, (_, i) => i + 1);
     }
-    return pages;
+    return pages
+      ? arrangePages(
+          pages,
+          subsetSelect.value as PageSubset,
+          handlingSelect.value === 'size' && reverse.input.checked
+        )
+      : null;
+  };
+
+  const layoutOptions = (): LayoutOptions => ({
+    handling: handlingSelect.value as Handling,
+    paper: paperSize(),
+    orientation: orientationSelect.value as Orientation,
+    sizing: scaleSelect.value as Sizing,
+    percent: numberOf(
+      handlingSelect.value === 'poster' ? posterPercentInput : percentInput
+    ),
+    perSheet: Number(perSheetSelect.value),
+    order: orderSelect.value as LayoutOptions['order'],
+    border: border.input.checked,
+    binding: bindingSelect.value as LayoutOptions['binding'],
+    overlap: (numberOf(overlapInput) / 25.4) * 72,
+    cutMarks: cutMarks.input.checked,
+  });
+
+  /** Whether the sheets are more than the pages, fitted to the paper. */
+  const hasLayout = (): boolean =>
+    handlingSelect.value !== 'size' || scaleSelect.value !== 'fit';
+
+  const planned = async (pages: number[]): Promise<Sheet[]> => {
+    await Promise.all(pages.map(pageSize));
+    const options = layoutOptions();
+    const sheets = planSheets(pages, (page) => pageSizes.get(page)!, options);
+    // Pages are placed in order, then the sheets come out last to first.
+    const { handling } = options;
+    return reverse.input.checked &&
+      (handling === 'multiple' || handling === 'poster')
+      ? sheets.reverse()
+      : sheets;
   };
 
   const isLandscape = async (pages: number[]): Promise<boolean> => {
@@ -537,10 +715,13 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
       : { width, height, quarterTurn };
   };
 
-  const paperPoints = (landscape: boolean): [number, number] => {
-    const [short, long] = PAPER_POINTS[paperSelect.value as PrintPaperSize];
-    return landscape ? [long, short] : [short, long];
-  };
+  /** Short and long side of the paper, in points. */
+  function paperSize(): [number, number] {
+    const named = PAPER_POINTS[paperSelect.value as PrintPaperSize];
+    if (named) return named;
+    const [, width, height] = paperSelect.value.split(':').map(Number);
+    return [Math.min(width, height), Math.max(width, height)];
+  }
 
   const copies = (): number =>
     Math.min(999, Math.max(1, Math.floor(Number(copiesInput.value)) || 1));
@@ -557,66 +738,111 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     const token = ++previewToken;
     const pages = selectedPages();
     const valid = Boolean(pages && pages.length > 0);
+    const parsed =
+      pagesSelect.value !== 'custom' ||
+      parsePageRanges(rangeInput.value, total) !== null;
     rangeError.classList.toggle(
       'hidden',
-      valid || pagesSelect.value !== 'custom' || rangeInput.value.trim() === ''
+      parsed || pagesSelect.value !== 'custom' || rangeInput.value.trim() === ''
     );
     printButton.disabled = busy || !valid || printers.length === 0;
 
     if (!pages || pages.length === 0) {
       paper.replaceChildren();
-      pagerLabel.textContent = '';
+      pagerLabel.textContent = parsed ? ds('printNothing') : '';
       prevButton.disabled = nextButton.disabled = true;
       return;
     }
 
-    previewIndex = Math.min(Math.max(previewIndex, 0), pages.length - 1);
-    pagerLabel.textContent = ds('printSheet', {
-      n: previewIndex + 1,
-      m: pages.length,
-    });
-    prevButton.disabled = previewIndex === 0;
-    nextButton.disabled = previewIndex === pages.length - 1;
-
-    const pageNumber = pages[previewIndex];
-    const landscape = await isLandscape(pages);
-    const [paperWidth, paperHeight] = paperPoints(landscape);
-    const size = await placement(pageNumber, landscape);
-    const page = await pdfDocument.getPage(pageNumber);
-    const rendered = await renderPage(
-      source.fontDocument,
-      page,
-      PREVIEW_SCALE,
-      size.quarterTurn
-    );
+    const sheets = await planned(pages);
     if (token !== previewToken) return;
+    previewIndex = Math.min(Math.max(previewIndex, 0), sheets.length - 1);
+    const sheet = sheets[previewIndex];
+    if (!sheet) return;
+    pagerLabel.textContent = ds(
+      handlingSelect.value === 'size' ? 'printSheet' : 'printSide',
+      { n: previewIndex + 1, m: sheets.length }
+    );
+    prevButton.disabled = previewIndex === 0;
+    nextButton.disabled = previewIndex === sheets.length - 1;
 
     const available = stage.getBoundingClientRect();
-    const sheetScale = Math.min(
-      (available.width - 48) / paperWidth,
-      (available.height - 48) / paperHeight
+    const zoom = Math.min(
+      (available.width - 48) / sheet.width,
+      (available.height - 48) / sheet.height
     );
-    paper.style.width = `${paperWidth * sheetScale}px`;
-    paper.style.height = `${paperHeight * sheetScale}px`;
-
-    const pageScale =
-      scaleSelect.value === 'actual'
-        ? 1
-        : Math.min(paperWidth / size.width, paperHeight / size.height);
-    const canvas = el('canvas');
-    canvas.width = rendered.width;
-    canvas.height = rendered.height;
-    canvas.getContext('2d')?.drawImage(rendered, 0, 0);
-    canvas.style.width = `${size.width * pageScale * sheetScale}px`;
-    canvas.style.height = `${size.height * pageScale * sheetScale}px`;
-    canvas.style.flexShrink = '0';
-    canvas.style.filter = colorSelect.value === 'mono' ? 'grayscale(1)' : '';
-    paper.replaceChildren(canvas);
+    const inPixels = (
+      node: HTMLElement,
+      box: { x: number; y: number; width: number; height: number },
+      within: { x: number; top: number }
+    ) => {
+      node.style.position = 'absolute';
+      node.style.left = `${(box.x - within.x) * zoom}px`;
+      node.style.top = `${(within.top - box.y - box.height) * zoom}px`;
+      node.style.width = `${box.width * zoom}px`;
+      node.style.height = `${box.height * zoom}px`;
+    };
+    const whole = { x: 0, top: sheet.height };
+    const drawn: HTMLElement[] = [];
+    for (const at of sheet.placements) {
+      const page = await pdfDocument.getPage(at.page);
+      const size = await pageSize(at.page);
+      const scale =
+        ((at.width * zoom) / (at.turned ? size.height : size.width)) *
+        Math.max(1, window.devicePixelRatio || 1);
+      const rendered = await renderPage(
+        source.fontDocument,
+        page,
+        scale,
+        at.turned
+      );
+      if (token !== previewToken) return;
+      const canvas = el('canvas');
+      canvas.width = rendered.width;
+      canvas.height = rendered.height;
+      canvas.getContext('2d')?.drawImage(rendered, 0, 0);
+      canvas.style.maxWidth = 'none';
+      canvas.style.filter = colorSelect.value === 'mono' ? 'grayscale(1)' : '';
+      if (at.border) canvas.style.outline = '1px solid #666';
+      const { clip } = at;
+      if (clip) {
+        const frame = el('div');
+        frame.style.overflow = 'hidden';
+        inPixels(frame, clip, whole);
+        inPixels(canvas, at, { x: clip.x, top: clip.y + clip.height });
+        frame.append(canvas);
+        drawn.push(frame);
+      } else {
+        inPixels(canvas, at, whole);
+        drawn.push(canvas);
+      }
+    }
+    for (const [x1, y1, x2, y2] of sheet.marks) {
+      const line = el('div');
+      line.style.background = '#000';
+      inPixels(
+        line,
+        {
+          x: Math.min(x1, x2),
+          y: Math.min(y1, y2),
+          width: Math.max(Math.abs(x2 - x1), 1 / zoom),
+          height: Math.max(Math.abs(y2 - y1), 1 / zoom),
+        },
+        whole
+      );
+      drawn.push(line);
+    }
+    paper.style.boxSizing = 'content-box';
+    paper.style.flexShrink = '0';
+    paper.style.width = `${sheet.width * zoom}px`;
+    paper.style.height = `${sheet.height * zoom}px`;
+    paper.replaceChildren(...drawn);
   }
 
   function close(): void {
     cancelled = true;
     previewToken++;
+    answerBacks?.(false);
     window.removeEventListener('keydown', onKeydown, true);
     overlay.remove();
     removePrintRoot();
@@ -636,6 +862,19 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
       scaleSelect,
       duplexSelect,
       colorSelect,
+      subsetSelect,
+      reverse.input,
+      collate.input,
+      handlingSelect,
+      percentInput,
+      perSheetSelect,
+      orderSelect,
+      border.input,
+      bindingSelect,
+      posterPercentInput,
+      overlapInput,
+      cutMarks.input,
+      contentSelect,
       systemButton,
       advancedButton,
       refreshPrintersButton,
@@ -652,31 +891,34 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     closeButton.disabled = value;
   }
 
-  async function pdfBytes(pages: number[]): Promise<Uint8Array | null> {
+  let wholeFile: Promise<Uint8Array | null> | null = null;
+
+  /** The document as a file, what was typed into its form included. */
+  async function readWhole(): Promise<Uint8Array | null> {
+    const edited = (pdfDocument.annotationStorage?.size ?? 0) > 0;
+    if (!edited && source.filePath) {
+      return bridge!.readOpenedFile(source.filePath);
+    }
+    const whole =
+      edited && pdfDocument.saveDocument
+        ? await pdfDocument.saveDocument()
+        : pdfDocument.getData
+          ? await pdfDocument.getData()
+          : null;
+    // Copy out of the viewer frame's realm for IPC / pdf-lib.
+    return whole ? new Uint8Array(whole) : null;
+  }
+
+  /** The PDF for one job; null when it cannot be made. */
+  async function pdfBytes(job: PrintJob | null): Promise<Uint8Array | null> {
     try {
-      const whole =
-        (pdfDocument.annotationStorage?.size ?? 0) > 0 &&
-        pdfDocument.saveDocument
-          ? await pdfDocument.saveDocument()
-          : pdfDocument.getData
-            ? await pdfDocument.getData()
-            : null;
-      if (!whole) return null;
-      // Copy out of the viewer frame's realm for IPC / pdf-lib.
-      const local = new Uint8Array(whole);
-      const all = pages.length === total && pages.every((p, i) => p === i + 1);
-      if (all) return local;
-      const { PDFDocument } = await import('pdf-lib');
-      const src = await PDFDocument.load(local, { ignoreEncryption: true });
-      if (src.isEncrypted) return null;
-      const out = await PDFDocument.create();
-      const copied = await out.copyPages(
-        src,
-        pages.map((p) => p - 1)
-      );
-      copied.forEach((page) => out.addPage(page));
-      return await out.save();
+      wholeFile ??= readWhole();
+      const whole = await wholeFile;
+      if (!whole || !job) return whole;
+      const { makePrintPdf } = await import('./print-pdf.js');
+      return await makePrintPdf(whole, job, (page) => pageSizes.get(page)!);
     } catch (e) {
+      wholeFile = null;
       console.warn('[Desktop] Print: could not prepare the PDF itself:', e);
       return null;
     }
@@ -693,6 +935,13 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     return Math.max(MIN_PRINT_DPI, Math.min(MAX_PRINT_DPI, Math.floor(fits)));
   }
 
+  function paperRequest(): Pick<PrintRequest, 'paperSize' | 'customPaper'> {
+    const paper = paperSelect.value;
+    if (paper in PAPER_POINTS) return { paperSize: paper as PrintPaperSize };
+    const [width, height] = paperSize();
+    return { paperSize: 'A4', customPaper: { width, height } };
+  }
+
   function buildRequest(
     landscape: boolean,
     extras: Partial<PrintRequest> = {}
@@ -700,25 +949,89 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     return {
       deviceName: printerSelect.value,
       copies: copies(),
-      paperSize: paperSelect.value as PrintPaperSize,
+      ...paperRequest(),
       landscape,
-      duplexMode: duplexSelect.value as PrintDuplexMode,
+      duplexMode:
+        duplexSelect.value === 'manual'
+          ? 'simplex'
+          : (duplexSelect.value as PrintDuplexMode),
       color: colorSelect.value === 'color',
-      printableArea: scaleSelect.value === 'fit',
-      collate: true,
+      // A layout has margins of its own.
+      printableArea: !hasLayout() && scaleSelect.value === 'fit',
+      collate: collate.input.checked,
       ...extras,
     };
   }
 
   function remember(): void {
-    const next: SavedSettings = {
-      printer: printerSelect.value,
-      paper: paperSelect.value as PrintPaperSize,
-      duplex: duplexSelect.value as PrintDuplexMode,
-      color: colorSelect.value === 'color',
-      scale: scaleSelect.value as Scale,
+    const printer = printerSelect.value;
+    saved.printers = {
+      ...(saved.printers ?? {}),
+      [printer]: {
+        paper: paperSelect.value,
+        // A booklet chooses this for itself.
+        duplex:
+          handlingSelect.value === 'booklet'
+            ? savedFor(printer).duplex
+            : (duplexSelect.value as Sides),
+        color: colorSelect.value === 'color',
+        scale: scaleSelect.value as Sizing,
+        percent: numberOf(percentInput),
+        collate: collate.input.checked,
+        reverse: reverse.input.checked,
+        backsReversed: backsReverse.input.checked,
+      },
     };
+    const next: SavedSettings = { printer, printers: saved.printers };
     setStoredItem(SETTINGS_KEY, JSON.stringify(next));
+  }
+
+  // Two-sided by hand: asked between the fronts and the backs.
+  const backsReverse = check('printManualReverse');
+  let answerBacks: ((goOn: boolean) => void) | null = null;
+
+  function askForBacks(): Promise<boolean> {
+    const panel = el(
+      'div',
+      'fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4'
+    );
+    const card = el(
+      'div',
+      'w-full max-w-md space-y-4 rounded-xl border border-gray-700 bg-gray-800 p-6 shadow-2xl'
+    );
+    card.setAttribute('role', 'alertdialog');
+    card.setAttribute('aria-modal', 'true');
+    const stop = el(
+      'button',
+      'rounded-md border border-gray-600 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-700',
+      ds('cancel')
+    );
+    const goOn = el(
+      'button',
+      'rounded-md bg-indigo-600 px-5 py-2 text-sm font-semibold text-white hover:bg-indigo-700',
+      ds('printManualContinue')
+    );
+    stop.type = goOn.type = 'button';
+    const row = el('div', 'flex justify-end gap-2');
+    row.append(stop, goOn);
+    card.append(
+      el('h4', 'text-lg font-semibold text-white', ds('printManualTitle')),
+      el('p', 'text-sm text-gray-300', ds('printManualBody')),
+      backsReverse.row,
+      row
+    );
+    panel.append(card);
+    overlay.append(panel);
+    goOn.focus();
+    return new Promise((resolve) => {
+      answerBacks = (yes) => {
+        answerBacks = null;
+        panel.remove();
+        resolve(yes);
+      };
+      stop.addEventListener('click', () => answerBacks?.(false));
+      goOn.addEventListener('click', () => answerBacks?.(true));
+    });
   }
 
   async function runPrint(systemDialog: boolean): Promise<void> {
@@ -729,22 +1042,44 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     cancelled = false;
     setBusy(true);
     try {
-      const landscape = await isLandscape(pages);
+      let sheets = hasLayout() ? await planned(pages) : null;
+      // Pages the size of the paper, as large as life, are the sheets.
+      if (
+        handlingSelect.value === 'size' &&
+        sheets?.every(
+          ({ width, height, placements: [at] }) =>
+            Math.abs(at.width - width) < 3 &&
+            Math.abs(at.height - height) < 3 &&
+            !at.turned
+        )
+      ) {
+        sheets = null;
+      }
+      if (sheets && sheets.length === 0) throw new Error(LAYOUT_FAILED);
+      await Promise.all(pages.map(pageSize));
+      const landscape = sheets
+        ? sheets[0].width > sheets[0].height
+        : await isLandscape(pages);
       const fit = scaleSelect.value === 'fit';
       const request = buildRequest(landscape, { systemDialog });
-
-      // The whole file, untouched: the main process prints it from disk.
-      const pdfPath =
-        source.filePath &&
-        !pdfDocument.annotationStorage?.size &&
+      const content = contentSelect.value as PrintContent;
+      const manual = duplexSelect.value === 'manual' && !systemDialog;
+      const asItIs =
+        !sheets &&
+        content === 'all' &&
         pages.length === total &&
-        pages.every((p, i) => p === i + 1)
-          ? source.filePath
-          : undefined;
-      const pdf = pdfPath ? null : await pdfBytes(pages);
-      if (cancelled) throw new Error('cancelled');
+        pages.every((p, i) => p === i + 1);
 
-      if (pdf || pdfPath) {
+      /** Sends one job; false when it could not be made into a PDF. */
+      const send = async (job: PrintJob | null): Promise<boolean> => {
+        // The whole file, untouched: the main process prints it from disk.
+        const pdfPath =
+          !job && source.filePath && !pdfDocument.annotationStorage?.size
+            ? source.filePath
+            : undefined;
+        const pdf = pdfPath ? null : await pdfBytes(job);
+        if (cancelled) throw new Error('cancelled');
+        if (!pdf && !pdfPath) return false;
         status.textContent = systemDialog
           ? ds('printOpeningSystem')
           : ds('printSending');
@@ -752,11 +1087,7 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
           ...request,
           ...(pdfPath ? { pdfPath } : { pdf: pdf! }),
         });
-        if (vector.success) {
-          remember();
-          close();
-          return;
-        }
+        if (vector.success) return true;
         // A job that may still come out must not be printed twice.
         if (
           vector.error === 'Unknown printer' ||
@@ -771,11 +1102,41 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
           throw new Error(vector.error || 'Print job failed');
         }
         if (cancelled) throw new Error('cancelled');
-        console.warn(
-          '[Desktop] Vector print unavailable, falling back to pictures:',
-          vector.error
+        console.warn('[Desktop] Vector print unavailable:', vector.error);
+        return false;
+      };
+
+      const part = (side: 'front' | 'back', turned = false): PrintJob =>
+        sheets
+          ? { sheets: sidesOf(sheets, side, turned), content }
+          : { pages: sidesOf(pages, side, turned), content };
+
+      let sent = false;
+      if (manual) {
+        if (!(await send(part('front')))) throw new Error(LAYOUT_FAILED);
+        remember();
+        // A single side has no back to print.
+        if ((sheets ?? pages).length > 1) {
+          status.textContent = '';
+          if (await askForBacks()) {
+            const backs = part('back', backsReverse.input.checked);
+            if (!(await send(backs))) throw new Error(LAYOUT_FAILED);
+          }
+        }
+        sent = true;
+      } else {
+        sent = await send(
+          asItIs ? null : sheets ? { sheets, content } : { pages, content }
         );
-      } else if (systemDialog) {
+      }
+      if (sent) {
+        remember();
+        close();
+        return;
+      }
+      // Pictures of the pages are only the pages, one a sheet, as they are.
+      if (sheets || content !== 'all') throw new Error(LAYOUT_FAILED);
+      if (systemDialog) {
         // No PDF bytes: fall back to the viewer's own print of the open tab.
         close();
         source.systemPrint();
@@ -859,6 +1220,7 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     } catch (e) {
       if (e instanceof Error && e.message === 'cancelled') {
         setBusy(false, ds('printCancelled'));
+        syncOptions();
         void updatePreview();
         return;
       }
@@ -866,6 +1228,7 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
       const raw = e instanceof Error && e.message ? e.message : '';
       const reason = raw ? `: ${localizePrintError(raw)}` : '';
       setBusy(false, `${ds('printFailed')}${reason}`);
+      syncOptions();
       status.classList.add('text-red-500');
       void updatePreview();
     } finally {
@@ -874,6 +1237,13 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
   }
 
   function onKeydown(e: KeyboardEvent): void {
+    if (answerBacks) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        answerBacks(false);
+      }
+      return;
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
       if (busy) {
@@ -902,14 +1272,122 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
     previewIndex = 0;
     refresh();
   });
+  let capabilities: PrinterCapabilities | null = null;
+
+  function syncOptions(): void {
+    const handling = handlingSelect.value;
+    sizeOptions.classList.toggle('hidden', handling !== 'size');
+    percentField.classList.toggle('hidden', scaleSelect.value !== 'custom');
+    multipleOptions.classList.toggle('hidden', handling !== 'multiple');
+    bookletOptions.classList.toggle('hidden', handling !== 'booklet');
+    posterOptions.classList.toggle('hidden', handling !== 'poster');
+    // A folded sheet has one way up.
+    orientationSelect.disabled = busy || handling === 'booklet';
+    reverse.input.disabled = busy || handling === 'booklet';
+    const sides = duplexSelect.value as Sides;
+    const unable =
+      sides !== 'manual' &&
+      sides !== 'simplex' &&
+      capabilities?.duplex === false;
+    duplexNote.textContent =
+      sides === 'manual'
+        ? ds('printManualHint')
+        : unable
+          ? ds('printNoDuplex')
+          : '';
+    duplexNote.classList.toggle('hidden', !duplexNote.textContent);
+  }
+
+  const hasPaper = (value: string): boolean =>
+    [...paperSelect.options].some((option) => option.value === value);
+
+  /** The printer's remembered settings, then what its driver offers. */
+  async function usePrinter(): Promise<void> {
+    const printer = printerSelect.value;
+    const mine = savedFor(printer);
+    capabilities = null;
+    for (const option of [...paperSelect.options]) {
+      if (!(option.value in PAPER_POINTS)) option.remove();
+    }
+    paperSelect.value =
+      mine.paper && hasPaper(mine.paper) ? mine.paper : defaultPaper;
+    if (handlingSelect.value !== 'booklet') {
+      duplexSelect.value = mine.duplex ?? 'simplex';
+    }
+    colorSelect.value = mine.color === false ? 'mono' : 'color';
+    scaleSelect.value = mine.scale ?? 'fit';
+    percentInput.value = String(mine.percent ?? 100);
+    collate.input.checked = mine.collate ?? true;
+    reverse.input.checked = mine.reverse ?? false;
+    backsReverse.input.checked = mine.backsReversed ?? false;
+    syncOptions();
+    refresh();
+    if (!printer || !bridge!.printerCapabilities) return;
+    const read = await bridge!.printerCapabilities(printer).catch((e): null => {
+      console.warn('[Desktop] Could not ask the printer:', e);
+      return null;
+    });
+    if (!read || printerSelect.value !== printer || !overlay.isConnected) {
+      return;
+    }
+    capabilities = read;
+    const named = Object.values(PAPER_POINTS);
+    const millimetres = (points: number) => Math.round((points / 72) * 25.4);
+    for (const { name, width, height } of read.papers) {
+      const short = Math.min(width, height);
+      const long = Math.max(width, height);
+      const known = named.some(
+        ([w, h]) => Math.abs(w - short) < 5 && Math.abs(h - long) < 5
+      );
+      const value = `p:${short.toFixed(1)}:${long.toFixed(1)}`;
+      // Not the ones listed by name, nor sizes main.ts would turn down.
+      if (known || hasPaper(value) || short < 72 || long > 5000) continue;
+      const option = el(
+        'option',
+        '',
+        `${name} (${millimetres(short)} × ${millimetres(long)} mm)`
+      );
+      option.value = value;
+      paperSelect.append(option);
+    }
+    if (mine.paper && !busy && hasPaper(mine.paper)) {
+      paperSelect.value = mine.paper;
+      refresh();
+    }
+    syncOptions();
+  }
+
+  handlingSelect.addEventListener('change', () => {
+    // A booklet is folded along its short side.
+    if (handlingSelect.value === 'booklet' && duplexSelect.value !== 'manual') {
+      duplexSelect.value =
+        capabilities?.duplex === false ? 'manual' : 'shortEdge';
+    }
+  });
   for (const control of [
+    subsetSelect,
+    reverse.input,
+    handlingSelect,
+    percentInput,
+    perSheetSelect,
+    orderSelect,
+    border.input,
+    bindingSelect,
+    posterPercentInput,
+    overlapInput,
+    cutMarks.input,
     paperSelect,
     orientationSelect,
     scaleSelect,
     colorSelect,
+    duplexSelect,
   ]) {
-    control.addEventListener('change', refresh);
+    control.addEventListener('change', () => {
+      syncOptions();
+      refresh();
+    });
   }
+  printerSelect.addEventListener('change', () => void usePrinter());
   prevButton.addEventListener('click', () => {
     previewIndex--;
     refresh();
@@ -947,7 +1425,7 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
           if (canOpenAdvanced) printerRow.after(advancedButton);
         }
         syncPrinterUi();
-        refresh();
+        void usePrinter();
       } catch (e) {
         console.error('[Desktop] Refresh printers failed:', e);
       } finally {
@@ -975,5 +1453,5 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
 
   document.body.append(overlay);
   syncPrinterUi();
-  await updatePreview();
+  await usePrinter();
 }

@@ -83,6 +83,14 @@ export interface PrinterInfo {
   isDefault: boolean;
 }
 
+/** What a printer's driver says it can do. */
+export interface PrinterCapabilities {
+  /** Sizes in points, portrait. */
+  papers: Array<{ name: string; width: number; height: number }>;
+  duplex: boolean;
+  color: boolean;
+}
+
 export type PrintPaperSize = 'A3' | 'A4' | 'A5' | 'Letter' | 'Legal';
 export type PrintDuplexMode = 'simplex' | 'longEdge' | 'shortEdge';
 
@@ -90,6 +98,8 @@ export interface PrintRequest {
   deviceName: string;
   copies: number;
   paperSize: PrintPaperSize;
+  /** A paper of another size, in points, portrait; instead of paperSize. */
+  customPaper?: { width: number; height: number };
   landscape: boolean;
   duplexMode: PrintDuplexMode;
   color: boolean;
@@ -137,6 +147,7 @@ interface DesktopBridge {
   listPrinters(): Promise<PrinterInfo[]>;
   /** Opens the printer's own preferences / advanced settings (Windows). */
   openPrinterPreferences?(deviceName: string): Promise<boolean>;
+  printerCapabilities?(deviceName: string): Promise<PrinterCapabilities | null>;
   print(request: PrintRequest): Promise<PrintResult>;
   setLanguage(lang: string): void;
   registerPickedFile(file: File): Promise<OpenedFile | null>;

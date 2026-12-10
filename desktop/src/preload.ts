@@ -8,7 +8,8 @@ import {
   type OpenedFile,
   type EnsureResult,
   type InstallUpdateResult,
-  type PrinterInfo,
+  type PrinterCapabilities,
+  PrinterInfo,
   type PrintRequest,
   type PrintResult,
   type SaveMode,
@@ -122,6 +123,12 @@ const bridge = {
       IPC_CHANNELS.OPEN_PRINTER_PREFERENCES,
       deviceName
     );
+  },
+
+  printerCapabilities: (
+    deviceName: string
+  ): Promise<PrinterCapabilities | null> => {
+    return ipcRenderer.invoke(IPC_CHANNELS.PRINTER_CAPABILITIES, deviceName);
   },
 
   // Prints the page as it currently renders for print media, without
