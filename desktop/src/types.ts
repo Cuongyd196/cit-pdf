@@ -103,6 +103,8 @@ export interface PrintRequest {
    * PDF viewer so text and lines stay vectors, instead of the window.
    */
   pdf?: Uint8Array;
+  /** A file the user opened, to print as it is on disk instead of `pdf`. */
+  pdfPath?: string;
 }
 
 export interface PrintResult {
@@ -156,6 +158,8 @@ export const IPC_CHANNELS = {
   FILE_OPENED: 'bento:file-opened',
   FIND_TOOL: 'bento:find-tool',
   TAKE_OPENED_FILE: 'bento:take-opened-file',
+  STAT_OPENED_FILE: 'bento:stat-opened-file',
+  READ_OPENED_RANGE: 'bento:read-opened-range',
   READ_OPENED_FILE: 'bento:read-opened-file',
   ENSURE_MODULES: 'bento:ensure-modules',
   MODULE_PROGRESS: 'bento:module-progress',

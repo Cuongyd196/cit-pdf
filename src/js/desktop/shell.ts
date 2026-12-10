@@ -25,7 +25,12 @@ import {
   type ViewerSelectDetail,
   type ViewerTabsDetail,
 } from '../logic/view-pdf-events.js';
-import { whenViewerDocuments } from '../logic/viewer-document.js';
+import {
+  LARGE_FILE_BYTES,
+  setFileSource,
+  whenViewerDocuments,
+  type FileSource,
+} from '../logic/viewer-document.js';
 import { FIND_TOOL_EVENT } from './studio/commands.js';
 
 interface ShellOptions {
@@ -633,21 +638,50 @@ function acceptsPdf(input: HTMLInputElement): boolean {
   return !accept || accept.includes('pdf');
 }
 
+/** A large file for the viewer, read in parts; null to load it whole. */
+async function largeFileSource(file: OpenedFile): Promise<FileSource | null> {
+  const bridge = getBridge();
+  if (!document.getElementById('pdf-viewer-container')) return null;
+  const { statOpenedFile, readOpenedRange } = bridge ?? {};
+  if (!bridge || !statOpenedFile || !readOpenedRange) return null;
+  const { size } = await statOpenedFile(file.path);
+  if (size < LARGE_FILE_BYTES) return null;
+  return {
+    path: file.path,
+    size,
+    open: async () => {
+      const now = await statOpenedFile(file.path);
+      return {
+        size: now.size,
+        read: (begin, end) =>
+          readOpenedRange(file.path, begin, end, now.mtimeMs),
+      };
+    },
+    readAll: () => bridge.readOpenedFile(file.path),
+  };
+}
+
 async function injectFile(file: OpenedFile, quiet = false): Promise<boolean> {
   const bridge = getBridge();
   const input = getFileInput();
   if (!bridge || !input || !acceptsPdf(input)) return false;
   try {
-    const bytes = await bridge.readOpenedFile(file.path);
+    const source = await largeFileSource(file);
+    const bytes = source ? null : await bridge.readOpenedFile(file.path);
     const transfer = new DataTransfer();
     transfer.items.add(
-      new File([bytes as BlobPart], file.name, { type: 'application/pdf' })
+      new File(bytes ? [bytes as BlobPart] : [], file.name, {
+        type: 'application/pdf',
+      })
     );
     input.files = transfer.files;
     // The page reads the file back from the input, so that is the object
     // to remember the path for.
-    if (input.files?.[0])
-      fileOrigins.set(input.files[0], Promise.resolve(file));
+    const added = input.files?.[0];
+    if (added) {
+      fileOrigins.set(added, Promise.resolve(file));
+      if (source) setFileSource(added, source);
+    }
     injecting = true;
     try {
       input.dispatchEvent(new Event('change', { bubbles: true }));

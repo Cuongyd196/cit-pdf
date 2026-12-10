@@ -99,6 +99,8 @@ export interface PrintRequest {
   systemDialog?: boolean;
   /** The PDF itself, printed as vectors (OS or Chromium), not the window. */
   pdf?: Uint8Array;
+  /** A file the user opened, printed as it is on disk instead of `pdf`. */
+  pdfPath?: string;
 }
 
 export interface PrintResult {
@@ -125,6 +127,13 @@ interface DesktopBridge {
   onFindTool?(cb: () => void): () => void;
   takeOpenedFile(): Promise<OpenedFile | null>;
   readOpenedFile(path: string): Promise<Uint8Array>;
+  statOpenedFile?(path: string): Promise<{ size: number; mtimeMs: number }>;
+  readOpenedRange?(
+    path: string,
+    begin: number,
+    end: number,
+    mtimeMs: number
+  ): Promise<Uint8Array>;
   listPrinters(): Promise<PrinterInfo[]>;
   /** Opens the printer's own preferences / advanced settings (Windows). */
   openPrinterPreferences?(deviceName: string): Promise<boolean>;

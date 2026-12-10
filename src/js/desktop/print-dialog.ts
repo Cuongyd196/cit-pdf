@@ -5,8 +5,8 @@
  * main process.
  *
  * Paths (in order):
- * 1. Hand the PDF to the OS (Windows PrintTo / Print) or Chromium's PDF
- *    viewer — text and lines stay vectors.
+ * 1. Hand the PDF to Chromium's PDF viewer (or, for the system dialog, the
+ *    OS) — text and lines stay vectors.
  * 2. If that is unavailable, rasterise pages into a print-only container and
  *    print the window (print CSS hides everything else).
  *
@@ -59,6 +59,8 @@ export interface PrintSource {
    */
   fontDocument: Document;
   currentPage: number;
+  /** The file on disk, when the document shown is exactly that. */
+  filePath?: string;
   /** Last-resort escape: the viewer's own window.print. */
   systemPrint: () => void;
 }
@@ -662,8 +664,7 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
       if (!whole) return null;
       // Copy out of the viewer frame's realm for IPC / pdf-lib.
       const local = new Uint8Array(whole);
-      const all =
-        pages.length === total && pages.every((p, i) => p === i + 1);
+      const all = pages.length === total && pages.every((p, i) => p === i + 1);
       if (all) return local;
       const { PDFDocument } = await import('pdf-lib');
       const src = await PDFDocument.load(local, { ignoreEncryption: true });
@@ -732,28 +733,44 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
       const fit = scaleSelect.value === 'fit';
       const request = buildRequest(landscape, { systemDialog });
 
-      const pdf = await pdfBytes(pages);
+      // The whole file, untouched: the main process prints it from disk.
+      const pdfPath =
+        source.filePath &&
+        !pdfDocument.annotationStorage?.size &&
+        pages.length === total &&
+        pages.every((p, i) => p === i + 1)
+          ? source.filePath
+          : undefined;
+      const pdf = pdfPath ? null : await pdfBytes(pages);
       if (cancelled) throw new Error('cancelled');
 
-      if (pdf) {
+      if (pdf || pdfPath) {
         status.textContent = systemDialog
           ? ds('printOpeningSystem')
           : ds('printSending');
-        const vector = await bridge!.print({ ...request, pdf });
-        if (cancelled) throw new Error('cancelled');
+        const vector = await bridge!.print({
+          ...request,
+          ...(pdfPath ? { pdfPath } : { pdf: pdf! }),
+        });
         if (vector.success) {
           remember();
           close();
           return;
         }
-        if (vector.error === 'Unknown printer') {
+        // A job that may still come out must not be printed twice.
+        if (
+          vector.error === 'Unknown printer' ||
+          vector.error === 'Printer did not answer'
+        ) {
           throw new Error(vector.error);
         }
         if (systemDialog) {
           // Cancel is not a failure and must not print the pages again.
-          if (vector.error === 'Print job canceled') throw new Error('cancelled');
+          if (vector.error === 'Print job canceled')
+            throw new Error('cancelled');
           throw new Error(vector.error || 'Print job failed');
         }
+        if (cancelled) throw new Error('cancelled');
         console.warn(
           '[Desktop] Vector print unavailable, falling back to pictures:',
           vector.error
@@ -941,8 +958,7 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
   advancedButton.addEventListener('click', () => {
     if (busy || !canOpenAdvanced || !printerSelect.value) return;
     status.classList.remove('text-red-500');
-    void bridge!
-      .openPrinterPreferences!(printerSelect.value)
+    void bridge!.openPrinterPreferences!(printerSelect.value)
       .then((ok) => {
         if (!ok) {
           status.textContent = ds('printAdvancedFailed');

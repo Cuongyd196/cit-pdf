@@ -78,6 +78,29 @@ const bridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.READ_OPENED_FILE, filePath);
   },
 
+  /** Size and version of an opened file, for reading it in parts. */
+  statOpenedFile: (
+    filePath: string
+  ): Promise<{ size: number; mtimeMs: number }> => {
+    return ipcRenderer.invoke(IPC_CHANNELS.STAT_OPENED_FILE, filePath);
+  },
+
+  /** Bytes begin..end (end excluded); fails if the file changed since. */
+  readOpenedRange: (
+    filePath: string,
+    begin: number,
+    end: number,
+    mtimeMs: number
+  ): Promise<Uint8Array> => {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.READ_OPENED_RANGE,
+      filePath,
+      begin,
+      end,
+      mtimeMs
+    );
+  },
+
   openExternal: (url: string): Promise<void> => {
     return ipcRenderer.invoke(IPC_CHANNELS.OPEN_EXTERNAL, url);
   },

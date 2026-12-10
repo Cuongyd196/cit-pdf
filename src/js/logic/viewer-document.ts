@@ -38,6 +38,58 @@ export type CloseGuard = (file: File) => Promise<boolean>;
  */
 export const VIEWER_KEYDOWN_EVENT = 'cit:viewer-keydown';
 
+/** Files from this size on are read in parts instead of loaded whole. */
+export const LARGE_FILE_BYTES = 32 * 1024 * 1024;
+
+/** One version of a large file, read in parts. */
+export interface FileReading {
+  size: number;
+  /** Bytes begin..end (end excluded). Fails when the file has changed. */
+  read(begin: number, end: number): Promise<Uint8Array>;
+}
+
+/**
+ * Where a tab's bytes come from when its File holds none: the desktop app
+ * opens a large file by path and leaves the File empty.
+ */
+export interface FileSource {
+  path: string;
+  size: number;
+  open(): Promise<FileReading>;
+  readAll(): Promise<Uint8Array>;
+}
+
+const sources = new WeakMap<File, FileSource>();
+
+export function setFileSource(file: File, source: FileSource): void {
+  sources.set(file, source);
+}
+
+export function fileSource(file: File): FileSource | undefined {
+  return sources.get(file);
+}
+
+export function fileSize(file: File): number {
+  return sources.get(file)?.size ?? file.size;
+}
+
+export async function fileBytes(file: File): Promise<Uint8Array> {
+  const source = sources.get(file);
+  return source ? source.readAll() : new Uint8Array(await file.arrayBuffer());
+}
+
+/** How to read a file in parts, or null for one small enough to load whole. */
+export function readInParts(file: File): (() => Promise<FileReading>) | null {
+  const source = sources.get(file);
+  if (source) return () => source.open();
+  if (file.size < LARGE_FILE_BYTES) return null;
+  return async () => ({
+    size: file.size,
+    read: async (begin, end) =>
+      new Uint8Array(await file.slice(begin, end).arrayBuffer()),
+  });
+}
+
 let documents: ViewerDocuments | null = null;
 const waiting: Array<(docs: ViewerDocuments) => void> = [];
 let closeGuard: CloseGuard | null = null;

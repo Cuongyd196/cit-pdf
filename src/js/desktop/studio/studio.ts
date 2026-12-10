@@ -9,6 +9,8 @@ import { downloadFile } from '../../utils/helpers.js';
 import {
   VIEWER_KEYDOWN_EVENT,
   VIEWER_PAGES_EVENT,
+  fileBytes,
+  fileSize as openedFileSize,
   setCloseGuard,
   whenViewerDocuments,
   type ViewerDocuments,
@@ -463,10 +465,10 @@ export async function initStudio(
   async function historyFor(file: File): Promise<EditHistory> {
     const known = histories.get(file);
     if (known) return known;
-    const buffer = await file.arrayBuffer();
+    const bytes = await fileBytes(file);
     const made = histories.get(file);
     if (made) return made;
-    const history = new EditHistory(new Uint8Array(buffer));
+    const history = new EditHistory(bytes);
     histories.set(file, history);
     return history;
   }
@@ -752,7 +754,7 @@ export async function initStudio(
     // Always there for a document, so the row does not jump on a first change.
     cluster.classList.toggle('hidden', !file);
     const pages = file ? docs.pageCount(file) : null;
-    const size = history?.current.length ?? file?.size ?? 0;
+    const size = history?.current.length ?? (file ? openedFileSize(file) : 0);
     // The size is the first thing to go on a narrow window.
     info.replaceChildren(
       ...(pages === null

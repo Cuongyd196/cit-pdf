@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import {
   app,
   BrowserWindow,
@@ -588,6 +588,67 @@ ipcMain.handle(
   }
 );
 
+// Large files are read in parts, as the viewer asks for them, so they never
+// sit in memory whole.
+ipcMain.handle(
+  IPC_CHANNELS.STAT_OPENED_FILE,
+  async (
+    _event,
+    filePath: string
+  ): Promise<{ size: number; mtimeMs: number }> => {
+    if (!allowedOpenPaths.has(filePath)) {
+      throw new Error('File was not opened by the user');
+    }
+    const { size, mtimeMs } = await fs.promises.stat(filePath);
+    return { size, mtimeMs };
+  }
+);
+
+ipcMain.handle(
+  IPC_CHANNELS.READ_OPENED_RANGE,
+  async (
+    _event,
+    filePath: string,
+    begin: number,
+    end: number,
+    mtimeMs: number
+  ): Promise<Uint8Array> => {
+    if (!allowedOpenPaths.has(filePath)) {
+      throw new Error('File was not opened by the user');
+    }
+    const handle = await fs.promises.open(filePath, 'r');
+    try {
+      const stat = await handle.stat();
+      // Parts of two versions of a file would make a broken document.
+      if (stat.mtimeMs !== mtimeMs) throw new Error('File changed on disk');
+      if (
+        !Number.isSafeInteger(begin) ||
+        !Number.isSafeInteger(end) ||
+        begin < 0 ||
+        end <= begin ||
+        end > stat.size
+      ) {
+        throw new Error('Bad range');
+      }
+      const bytes = new Uint8Array(end - begin);
+      let done = 0;
+      while (done < bytes.length) {
+        const { bytesRead } = await handle.read(
+          bytes,
+          done,
+          bytes.length - done,
+          begin + done
+        );
+        if (bytesRead === 0) throw new Error('File changed on disk');
+        done += bytesRead;
+      }
+      return bytes;
+    } finally {
+      await handle.close();
+    }
+  }
+);
+
 ipcMain.handle(
   IPC_CHANNELS.OPEN_EXTERNAL,
   async (_event, url: string): Promise<void> => {
@@ -943,9 +1004,7 @@ ipcMain.handle(
     if (process.platform === 'darwin') {
       // System Settings → Printers & Scanners; no per-printer prefs deep-link.
       return shell
-        .openExternal(
-          'x-apple.systempreferences:com.apple.preference.print'
-        )
+        .openExternal('x-apple.systempreferences:com.apple.preference.print')
         .then(() => true)
         .catch(() => false);
     }
@@ -960,11 +1019,13 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   return Promise.race([promise, sleep(ms).then(() => null)]);
 }
 
-/** Chromium's silent PDF print often never calls back; do not wait minutes. */
-const VECTOR_PRINT_TIMEOUT_MS = 25_000;
+/** How long a print job may take to be handed over, however small. */
+const VECTOR_PRINT_TIMEOUT_MS = 180_000;
+/** Extra waiting time per megabyte, for large files. */
+const PRINT_MS_PER_MB = 300;
 /** Raster/window print: same hang risk, shorter than leaving the dialog stuck. */
 const WINDOW_PRINT_TIMEOUT_MS = 60_000;
-/** PrintTo reads the temp file after Start-Process returns; delete later. */
+/** The reader opens the temp file after Start-Process returns; delete later. */
 const PRINT_TEMP_KEEP_MS = 120_000;
 
 function deletePrintTempLater(file: string): void {
@@ -994,7 +1055,7 @@ function asPdfBytes(value: unknown): Uint8Array | null {
 }
 
 /**
- * ProgIds of PDF readers that register shell\print and shell\printto.
+ * ProgIds of PDF readers that register shell\print.
  * The user's .pdf association is often CIT-PDF itself (no print verb), so
  * we look these up directly instead of printing "with the default app".
  */
@@ -1007,17 +1068,18 @@ const PDF_READER_PROGIDS = [
   'PDFXEdit.PDF',
 ];
 
-function regDefault(key: string): string | null {
-  try {
-    const out = execFileSync('reg', ['query', key, '/ve'], {
-      encoding: 'utf8',
-      timeout: 3000,
-      windowsHide: true,
-    });
-    return /REG_SZ\s+(.+)\s*$/m.exec(out)?.[1]?.trim() || null;
-  } catch {
-    return null;
-  }
+function regDefault(key: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      'reg',
+      ['query', key, '/ve'],
+      { encoding: 'utf8', timeout: 3000, windowsHide: true },
+      (error, out) =>
+        resolve(
+          error ? null : /REG_SZ\s+(.+)\s*$/m.exec(out)?.[1]?.trim() || null
+        )
+    );
+  });
 }
 
 function isOurExecutable(exe: string): boolean {
@@ -1050,13 +1112,13 @@ function splitCommandLine(line: string): string[] {
 }
 
 /**
- * The print or printto command of an installed PDF reader, or null when
+ * The print command of an installed PDF reader, or null when
  * none is installed (Edge/Chrome/CIT-PDF do not count — they cannot silent-
- * print a PDF file). %1 file, %2 printer, %3 driver, %4 port.
+ * print a PDF file). %1 stands for the file.
  */
-function readerPrintCommand(verb: 'print' | 'printto'): string | null {
+async function readerPrintCommand(): Promise<string | null> {
   for (const progId of PDF_READER_PROGIDS) {
-    const command = regDefault(`HKCR\\${progId}\\shell\\${verb}\\command`);
+    const command = await regDefault(`HKCR\\${progId}\\shell\\print\\command`);
     if (!command) continue;
     const exe = splitCommandLine(command)[0];
     if (!exe || isOurExecutable(exe) || !fs.existsSync(exe)) continue;
@@ -1088,152 +1150,18 @@ function runDetached(command: string, args: string[]): Promise<boolean> {
   });
 }
 
-function runPowerShell(
-  script: string,
-  env: NodeJS.ProcessEnv,
-  timeoutMs = 30_000
-): Promise<boolean> {
-  const encoded = Buffer.from(script, 'utf16le').toString('base64');
-  return new Promise((resolve) => {
-    execFile(
-      'powershell.exe',
-      ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-      { timeout: timeoutMs, windowsHide: true, env },
-      (error) => {
-        if (error) {
-          console.error('[Main] Print ticket script failed:', error.message);
-          resolve(false);
-        } else {
-          resolve(true);
-        }
-      }
-    );
-  });
-}
-
-/** Snapshot the user's ticket, then set duplex / colour / paper / copies. */
-const APPLY_PRINT_TICKET = `
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-Add-Type -AssemblyName System.Printing
-$queue = (New-Object System.Printing.LocalPrintServer).GetPrintQueue($env:CIT_PRINT_PRINTER)
-$src = $queue.UserPrintTicket.GetXmlStream()
-$ms = New-Object System.IO.MemoryStream
-$src.CopyTo($ms)
-[System.IO.File]::WriteAllBytes($env:CIT_TICKET_BACKUP, $ms.ToArray())
-$ticket = New-Object System.Printing.PrintTicket (New-Object System.IO.MemoryStream (,([System.IO.File]::ReadAllBytes($env:CIT_TICKET_BACKUP))))
-try {
-  $ticket.Duplexing = switch ($env:CIT_PRINT_DUPLEX) {
-    'longEdge' { [System.Printing.Duplexing]::TwoSidedLongEdge }
-    'shortEdge' { [System.Printing.Duplexing]::TwoSidedShortEdge }
-    default { [System.Printing.Duplexing]::OneSided }
-  }
-} catch {}
-try {
-  if ($env:CIT_PRINT_COLOR -eq '0') { $ticket.OutputColor = [System.Printing.OutputColor]::Grayscale }
-  else { $ticket.OutputColor = [System.Printing.OutputColor]::Color }
-} catch {}
-try {
-  $media = switch ($env:CIT_PRINT_PAPER) {
-    'A3' { [System.Printing.PageMediaSizeName]::ISOA3 }
-    'A5' { [System.Printing.PageMediaSizeName]::ISOA5 }
-    'Letter' { [System.Printing.PageMediaSizeName]::NorthAmericaLetter }
-    'Legal' { [System.Printing.PageMediaSizeName]::NorthAmericaLegal }
-    default { [System.Printing.PageMediaSizeName]::ISOA4 }
-  }
-  $ticket.PageMediaSize = New-Object System.Printing.PageMediaSize $media
-} catch {}
-try {
-  if ($env:CIT_PRINT_LANDSCAPE -eq '1') { $ticket.PageOrientation = [System.Printing.PageOrientation]::Landscape }
-  else { $ticket.PageOrientation = [System.Printing.PageOrientation]::Portrait }
-} catch {}
-try {
-  $n = [int]$env:CIT_PRINT_COPIES
-  if ($n -lt 1) { $n = 1 }
-  if ($n -gt 999) { $n = 999 }
-  $ticket.CopyCount = $n
-} catch {}
-try {
-  if ($env:CIT_PRINT_COLLATE -eq '1') { $ticket.Collation = [System.Printing.Collation]::Collated }
-  else { $ticket.Collation = [System.Printing.Collation]::Uncollated }
-} catch {}
-$queue.UserPrintTicket = $ticket
-$queue.Commit()
-`;
-
-const RESTORE_PRINT_TICKET = `
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-Add-Type -AssemblyName System.Printing
-$queue = (New-Object System.Printing.LocalPrintServer).GetPrintQueue($env:CIT_PRINT_PRINTER)
-$bytes = [System.IO.File]::ReadAllBytes($env:CIT_TICKET_BACKUP)
-$ticket = New-Object System.Printing.PrintTicket (New-Object System.IO.MemoryStream (,$bytes))
-$queue.UserPrintTicket = $ticket
-$queue.Commit()
-`;
-
 /**
- * Windows: if Foxit, Adobe, Sumatra or PDF-XChange is installed, hand the
- * PDF to that reader so text stays vectors. Foxit's own command cannot say
- * "duplex", so the printer's per-user ticket is set first (two-sided, colour,
- * paper, copies) and restored after the reader has taken the job.
- * When no reader is installed, returns false — never via the .pdf association,
- * which on this app is CIT-PDF itself.
+ * Windows: opens the print dialog of an installed PDF reader (Foxit, Adobe,
+ * Sumatra, PDF-XChange) on the file. False when none is installed. Never
+ * goes by the .pdf association, which may be CIT-PDF itself.
  */
-async function printPdfViaWindowsShell(
-  file: string,
-  options: VectorPrintOptions
-): Promise<boolean> {
-  const template = readerPrintCommand(options.systemDialog ? 'print' : 'printto');
+async function printPdfViaWindowsShell(file: string): Promise<boolean> {
+  const template = await readerPrintCommand();
   if (!template) return false;
-
-  const parts = splitCommandLine(template)
-    .map((part) =>
-      part
-        .replaceAll('%1', file)
-        .replaceAll('%2', options.deviceName)
-        .replaceAll('%3', '')
-        .replaceAll('%4', '')
-    )
+  const [exe, ...args] = splitCommandLine(template)
+    .map((part) => part.replaceAll('%1', file))
     .filter((part) => part !== '');
-  const [exe, ...args] = parts;
-  if (!exe) return false;
-
-  // The system dialog has its own duplex / Properties controls.
-  if (options.systemDialog) return runDetached(exe, args);
-
-  const backup = path.join(os.tmpdir(), `cit-ticket-${crypto.randomUUID()}.xml`);
-  const ticketEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    CIT_TICKET_BACKUP: backup,
-    CIT_PRINT_PRINTER: options.deviceName,
-    CIT_PRINT_DUPLEX: options.duplexMode,
-    CIT_PRINT_COLOR: options.color ? '1' : '0',
-    CIT_PRINT_PAPER: options.paperSize,
-    CIT_PRINT_LANDSCAPE: options.landscape ? '1' : '0',
-    CIT_PRINT_COPIES: String(options.copies),
-    CIT_PRINT_COLLATE: options.collate ? '1' : '0',
-  };
-  const applied = await runPowerShell(APPLY_PRINT_TICKET, ticketEnv);
-  if (!applied) return false;
-  try {
-    const handed = await new Promise<boolean>((resolve) => {
-      execFile(exe, args, { timeout: 90_000, windowsHide: true }, (error) => {
-        if (error) {
-          console.error('[Main] PDF reader print failed:', error.message);
-          resolve(false);
-        } else {
-          resolve(true);
-        }
-      });
-    });
-    // The reader copies the ticket when it spools; keep it that long.
-    if (handed) await sleep(2000);
-    return handed;
-  } finally {
-    await runPowerShell(RESTORE_PRINT_TICKET, ticketEnv);
-    fs.promises.rm(backup, { force: true }).catch(() => {});
-  }
+  return exe ? runDetached(exe, args) : false;
 }
 
 interface VectorPrintOptions {
@@ -1262,7 +1190,7 @@ interface VectorPrintOptions {
 function printPdfViaWindowsNative(
   file: string,
   options: VectorPrintOptions
-): Promise<'ok' | 'cancel' | 'fail'> {
+): Promise<'ok' | 'cancel' | 'fail' | 'timeout'> {
   const script = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -1368,7 +1296,14 @@ exit 0
   return new Promise((resolve) => {
     execFile(
       'powershell.exe',
-      ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      [
+        '-NoProfile',
+        '-STA',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-EncodedCommand',
+        encoded,
+      ],
       {
         timeout: options.systemDialog ? 300_000 : 120_000,
         windowsHide: !options.systemDialog,
@@ -1400,7 +1335,8 @@ exit 0
           return;
         }
         console.error('[Main] Native Windows print failed:', error);
-        resolve('fail');
+        // Stopped part way: some pages may have reached the printer.
+        resolve(error.killed ? 'timeout' : 'fail');
       }
     );
   });
@@ -1413,8 +1349,11 @@ exit 0
  * that is not found (a later Chromium may change it), a first-page print to
  * memory, with a time limit, tells instead.
  */
-async function pdfViewerReady(win: BrowserWindow): Promise<boolean> {
-  const deadline = Date.now() + 20_000;
+async function pdfViewerReady(
+  win: BrowserWindow,
+  waitMs: number
+): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
   let progressUnknownSince = 0;
   while (Date.now() < deadline) {
     if (win.isDestroyed()) return false;
@@ -1459,30 +1398,32 @@ async function pdfViewerReady(win: BrowserWindow): Promise<boolean> {
 const PRINT_DPI = { horizontal: 600, vertical: 600 };
 
 /**
- * Prints a PDF as vectors.
- * Windows: OS Print / PrintTo first when those can honour the request
- * (Chromium silent PDF print often never calls back). Chromium is used when
- * duplex/mono must be set from the app, on other OSes, or as fallback.
+ * Prints a PDF through Chromium's PDF viewer in a hidden window, which keeps
+ * text and lines as vectors. On Windows the system dialog is the PDF
+ * reader's or Windows' own, and pages are drawn by Windows when the viewer
+ * cannot load the file. Once a job is sent there is no second way: it may
+ * still come out, and the pages would print twice.
  */
 async function printPdfVector(
-  bytes: Uint8Array,
+  source: Uint8Array | string,
   options: VectorPrintOptions
 ): Promise<PrintResult> {
-  const file = path.join(
-    os.tmpdir(),
-    `cit-pdf-print-${crypto.randomUUID()}.pdf`
-  );
+  const isTemp = typeof source !== 'string';
+  const file = isTemp
+    ? path.join(os.tmpdir(), `cit-pdf-print-${crypto.randomUUID()}.pdf`)
+    : source;
   let win: BrowserWindow | null = null;
   let keepTemp = false;
   try {
-    await fs.promises.writeFile(file, Buffer.from(bytes));
+    if (typeof source !== 'string') await fs.promises.writeFile(file, source);
+    const { size } = await fs.promises.stat(file);
+    const extraMs = (size / 1e6) * PRINT_MS_PER_MB;
 
     if (options.dryRunPath) {
       // Need the Chromium viewer only to re-encode for the dry-run file.
-    } else if (process.platform === 'win32') {
-      // A PDF reader keeps vectors. Duplex, colour and paper are written
-      // onto the printer ticket first — the reader's command has no such flags.
-      const handedOff = await printPdfViaWindowsShell(file, options);
+    } else if (process.platform === 'win32' && options.systemDialog) {
+      // A PDF reader's own dialog keeps vectors.
+      const handedOff = await printPdfViaWindowsShell(file);
       if (handedOff) {
         keepTemp = true;
         return { success: true };
@@ -1510,8 +1451,23 @@ async function printPdfVector(
     win.webContents.on('will-navigate', (e) => e.preventDefault());
     await win.loadFile(file);
 
-    if (!(await pdfViewerReady(win)))
+    if (!(await pdfViewerReady(win, 60_000 + extraMs))) {
+      // Nothing was sent to the printer yet, so another way is safe.
+      if (process.platform === 'win32' && !options.systemDialog) {
+        win.destroy();
+        const native = await printPdfViaWindowsNative(file, options);
+        return native === 'ok'
+          ? { success: true }
+          : {
+              success: false,
+              error:
+                native === 'timeout'
+                  ? 'Printer did not answer'
+                  : 'vector-unavailable',
+            };
+      }
       return { success: false, error: 'vector-unavailable' };
+    }
 
     if (options.dryRunPath) {
       const pdf = await win.webContents.printToPDF({
@@ -1532,21 +1488,13 @@ async function printPdfVector(
         clearTimeout(timer);
         resolve(result);
       };
-      // Silent PDF print may never call back; cancel and let the dialog
-      // fall back to pictures. System dialog waits longer for the user.
+      // A job that never reports back must not hold the dialog forever.
       const timer = setTimeout(
         () => {
           console.error('[Main] Chromium PDF print timed out');
-          if (silent && win && !win.isDestroyed()) {
-            win.destroy();
-            win = null;
-          }
-          finish({
-            success: false,
-            error: silent ? 'vector-unavailable' : 'Printer did not answer',
-          });
+          finish({ success: false, error: 'Printer did not answer' });
         },
-        silent ? VECTOR_PRINT_TIMEOUT_MS : 300_000
+        (silent ? VECTOR_PRINT_TIMEOUT_MS : 300_000) + extraMs
       );
       win!.webContents.print(
         {
@@ -1585,7 +1533,9 @@ async function printPdfVector(
       await sleep(1500);
       if (win && !win.isDestroyed()) win.destroy();
     }
-    if (keepTemp) deletePrintTempLater(file);
+    if (!isTemp) {
+      // The user's own file.
+    } else if (keepTemp) deletePrintTempLater(file);
     else fs.promises.rm(file, { force: true }).catch(() => {});
   }
 }
@@ -1611,15 +1561,19 @@ ipcMain.handle(
     // Development aid: write the print layout to a PDF instead of printing.
     const dryRunPath = process.env.CIT_PRINT_TO_FILE;
 
-    const pdfBytes = asPdfBytes(request.pdf);
-    if (pdfBytes) {
+    const pdfSource =
+      typeof request.pdfPath === 'string' &&
+      allowedOpenPaths.has(request.pdfPath)
+        ? request.pdfPath
+        : asPdfBytes(request.pdf);
+    if (pdfSource) {
       if (!dryRunPath && !systemDialog) {
         const known = await contents.getPrintersAsync();
         if (!known.some((printer) => printer.name === request.deviceName)) {
           return { success: false, error: 'Unknown printer' };
         }
       }
-      return printPdfVector(pdfBytes, {
+      return printPdfVector(pdfSource, {
         deviceName: request.deviceName,
         copies,
         paperSize,
