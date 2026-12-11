@@ -255,6 +255,44 @@ function check(
   return { row, input };
 }
 
+/** An "i" beside an option that opens an explanation under it. */
+function withHelp(
+  option: HTMLElement,
+  labelKey: DesktopStringKey,
+  helpKey: DesktopStringKey
+): HTMLElement {
+  // Beside the option, not in it: a label passes its clicks to the first
+  // control inside, which must stay the option's own.
+  const wrapper = el('div', 'relative');
+  const button = el(
+    'button',
+    'absolute right-0 -top-1 flex h-5 w-5 items-center justify-center rounded-full border border-gray-500 text-xs font-semibold text-gray-300 hover:border-indigo-500 hover:text-indigo-400',
+    'i'
+  );
+  button.type = 'button';
+  const label = ds('printHelp', { name: ds(labelKey) });
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.setAttribute('aria-expanded', 'false');
+  const help = el(
+    'div',
+    'mt-2 hidden space-y-1 rounded-md bg-gray-900 px-3 py-2 text-xs text-gray-300'
+  );
+  help.id = `desktop-${helpKey}`;
+  help.append(
+    ...ds(helpKey)
+      .split('\n')
+      .map((line) => el('p', '', line))
+  );
+  button.setAttribute('aria-controls', help.id);
+  button.addEventListener('click', () => {
+    const hidden = help.classList.toggle('hidden');
+    button.setAttribute('aria-expanded', String(!hidden));
+  });
+  wrapper.append(option, button, help);
+  return wrapper;
+}
+
 function fillPrinterSelect(
   node: HTMLSelectElement,
   printers: PrinterInfo[],
@@ -517,7 +555,10 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
   };
   const percentField = field('printPercent', percentInput);
   const sizeOptions = el('div', 'space-y-4');
-  sizeOptions.append(field('printScale', scaleSelect), percentField);
+  sizeOptions.append(
+    withHelp(field('printScale', scaleSelect), 'printScale', 'printScaleHelp'),
+    percentField
+  );
   const multipleOptions = el('div', 'space-y-4');
   multipleOptions.append(
     twoColumns(
@@ -537,27 +578,46 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
   );
   const sidesField = field('printSides', duplexSelect);
   sidesField.append(duplexNote);
+  for (const { row } of [collate, reverse]) row.style.paddingRight = '1.75rem';
+  const collateField = withHelp(
+    collate.row,
+    'printCollate',
+    'printCollateHelp'
+  );
+  // One copy has no sets to keep together.
+  const syncCollate = () =>
+    collateField.classList.toggle('hidden', !(Number(copiesInput.value) >= 2));
+  copiesInput.addEventListener('input', syncCollate);
+  syncCollate();
 
   settings.append(
     twoColumns(
       field('printCopies', copiesInput),
       field('printPaper', paperSelect)
     ),
-    collate.row,
+    collateField,
     pagesField,
     field('printSubset', subsetSelect),
-    reverse.row,
+    withHelp(reverse.row, 'printReverse', 'printReverseHelp'),
     twoColumns(
       field('printOrientation', orientationSelect),
       field('printColor', colorSelect)
     ),
-    field('printHandling', handlingSelect),
+    withHelp(
+      field('printHandling', handlingSelect),
+      'printHandling',
+      'printHandlingHelp'
+    ),
     sizeOptions,
     multipleOptions,
     bookletOptions,
     posterOptions,
-    sidesField,
-    field('printContent', contentSelect)
+    withHelp(sidesField, 'printSides', 'printSidesHelp'),
+    withHelp(
+      field('printContent', contentSelect),
+      'printContent',
+      'printContentHelp'
+    )
   );
 
   // Preview column
@@ -1252,6 +1312,9 @@ export async function openPrintDialog(source: PrintSource): Promise<void> {
       } else {
         close();
       }
+    } else if (e.key === 'Enter' && e.target instanceof HTMLButtonElement) {
+      // A button does its own thing: Cancel must not print.
+      return;
     } else if (e.key === 'Enter' && !printButton.disabled && !busy) {
       e.preventDefault();
       void runPrint(false);

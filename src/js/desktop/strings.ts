@@ -70,7 +70,20 @@ const STRINGS = {
     printJobFailed: 'Lệnh in thất bại',
     printSheet: 'Trang {n} / {m}',
     printSide: 'Mặt in {n} / {m}',
-    printCollate: 'In xong từng bộ rồi mới sang bộ sau',
+    printCollate: 'Xếp sẵn từng bộ',
+    printHelp: 'Giải thích: {name}',
+    printCollateHelp:
+      'Ví dụ in 2 bản của tệp 3 trang.\nCó tích: giấy ra 1, 2, 3 rồi 1, 2, 3; lấy từng bộ đem ghim.\nKhông tích: giấy ra 1, 1, 2, 2, 3, 3; phải tự chia thành từng bộ.',
+    printReverseHelp:
+      'In trang cuối trước, trang 1 sau cùng. Dùng khi máy in đẩy giấy ra ngửa mặt lên, để xấp giấy ra đúng thứ tự.',
+    printScaleHelp:
+      'Vừa khổ giấy: phóng hoặc thu trang cho vừa tờ giấy.\nKích thước thật: giữ nguyên cỡ, dùng cho bản vẽ, tem nhãn. Trang to hơn giấy sẽ bị cắt mép.\nThu nhỏ trang quá khổ: chỉ thu trang to hơn giấy, trang khác giữ nguyên.\nTự nhập %: 50 là in nhỏ còn một nửa.',
+    printHandlingHelp:
+      'Nhiều trang trên một mặt giấy: thu nhỏ để tiết kiệm giấy.\nSổ gấp đôi: xếp lại thứ tự trang để in hai mặt, gấp đôi xấp giấy là thành cuốn sổ.\nPoster: phóng to một trang ra nhiều tờ để dán lại thành tấm lớn.',
+    printSidesHelp:
+      'Lật theo cạnh dài: mở như sách, dùng cho trang dọc.\nLật theo cạnh ngắn: lật lên như lịch treo tường, dùng cho trang ngang.\nHai mặt thủ công: cho máy không tự in hai mặt. Máy in hết mặt trước rồi nhắc bạn lật giấy.',
+    printContentHelp:
+      'Ghi chú là phần tô sáng, chữ và hình vẽ thêm lên tệp.\nChỉ tài liệu: in như bản gốc, bỏ ghi chú và con dấu thêm vào.\nTài liệu và con dấu: bỏ ghi chú, vẫn in con dấu.\nChỉ ô biểu mẫu: chỉ in phần đã điền, dùng khi in lên mẫu giấy có sẵn.',
     printSubset: 'Chọn trang',
     printSubsetAll: 'Cả trang lẻ và chẵn',
     printSubsetOdd: 'Chỉ trang lẻ',
@@ -446,7 +459,20 @@ const STRINGS = {
     printJobFailed: 'Print job failed',
     printSheet: 'Page {n} / {m}',
     printSide: 'Side {n} / {m}',
-    printCollate: 'Finish one copy before the next',
+    printCollate: 'Keep copies in sets',
+    printHelp: 'Explain: {name}',
+    printCollateHelp:
+      'Example: 2 copies of a 3-page file.\nTicked: sheets come out 1, 2, 3, then 1, 2, 3, ready to staple.\nNot ticked: sheets come out 1, 1, 2, 2, 3, 3, for you to sort.',
+    printReverseHelp:
+      'Prints the last page first and page 1 last. Use it when the printer delivers sheets face up, so the stack ends up in order.',
+    printScaleHelp:
+      'Fit to paper: enlarges or shrinks the page to fill the sheet.\nActual size: keeps the size as is, for drawings and labels. Pages larger than the paper are cut off.\nShrink oversized pages: shrinks only pages larger than the paper.\nCustom %: 50 prints at half size.',
+    printHandlingHelp:
+      'Several pages per side: shrinks pages to save paper.\nBooklet: reorders the pages for two-sided printing, so the stack folds in half into a booklet.\nPoster: enlarges a page over several sheets to tape together.',
+    printSidesHelp:
+      'Flip on long edge: opens like a book, for portrait pages.\nFlip on short edge: turns up like a wall calendar, for landscape pages.\nBoth sides by hand: for printers that cannot print both sides. It prints the fronts, then asks you to turn the paper.',
+    printContentHelp:
+      'Comments are highlights, text and drawings added to the file.\nDocument only: leaves out comments and added stamps.\nDocument and stamps: leaves out comments but keeps stamps.\nForm fields only: prints just what was filled in, for pre-printed forms.',
     printSubset: 'Which pages',
     printSubsetAll: 'Odd and even pages',
     printSubsetOdd: 'Odd pages only',
