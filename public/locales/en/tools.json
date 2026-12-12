@@ -710,7 +710,7 @@
     "qualityHint": "Small text or a blurry scan: choose Sharpest (slower).",
     "advancedTitle": "Advanced options",
     "binarizeShort": "Boost contrast",
-    "binarizeHint": "Suits clean black-on-white scans.",
+    "binarizeHint": "Evens out a grey or patchy background. Done on its own when a page needs it.",
     "embedFontsShort": "Embed full fonts",
     "embedFontsHint": "Larger file, shows the same everywhere.",
     "whitelistShort": "Recognise only",

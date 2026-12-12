@@ -1,5 +1,14 @@
 import Tesseract from 'tesseract.js';
-import { PDFDocument, StandardFonts, rgb, PDFFont, degrees } from 'pdf-lib';
+import {
+  PDFDocument,
+  StandardFonts,
+  rgb,
+  PDFFont,
+  degrees,
+  pushGraphicsState,
+  popGraphicsState,
+  concatTransformationMatrix,
+} from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import { getFontForLanguage } from './font-loader.js';
 import { languageToFontFamily } from '../config/font-mappings.js';
@@ -13,11 +22,18 @@ import {
 import { getPDFDocument } from './helpers.js';
 import { loadPdfDocument } from './load-pdf-document.js';
 import { createConfiguredTesseractWorker } from './tesseract-runtime.js';
+import { prepareCanvasForOcr, unskewMatrix } from './ocr-preprocess.js';
 
 export interface OcrOptions {
   language: string;
   resolution: number;
+  /**
+   * Always even out the background before recognition. It is also done
+   * on its own when a page's background is grey or uneven.
+   */
   binarize: boolean;
+  /** Straighten tilted pages before recognition (default on). */
+  deskew?: boolean;
   whitelist: string;
   embedFullFonts?: boolean;
   psm?: Tesseract.PSM;
@@ -42,18 +58,6 @@ export interface OcrResult {
   pdfDoc: PDFDocument;
   fullText: string;
   warnings: OcrWarning[];
-}
-
-function binarizeCanvas(ctx: CanvasRenderingContext2D) {
-  const imageData = ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height);
-  const data = imageData.data;
-  for (let i = 0; i < data.length; i += 4) {
-    const brightness =
-      0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    const color = brightness > 128 ? 255 : 0;
-    data[i] = data[i + 1] = data[i + 2] = color;
-  }
-  ctx.putImageData(imageData, 0, 0);
 }
 
 function drawOcrTextLayer(
@@ -233,6 +237,7 @@ export async function performOcr(
     language,
     resolution,
     binarize,
+    deskew,
     whitelist,
     embedFullFonts,
     psm,
@@ -355,9 +360,12 @@ export async function performOcr(
         await pdfJsPage.render({ canvasContext: context, viewport, canvas })
           .promise;
 
-        if (binarize) {
-          binarizeCanvas(context);
-        }
+        // Recognition runs on the straightened page; the hidden text layer
+        // is turned back by the same angle so it lies over the scan.
+        const { skew } = prepareCanvasForOcr(canvas, {
+          deskew: deskew !== false,
+          forceClean: binarize,
+        });
 
         let pageText = '';
         let pageHocr = '';
@@ -417,6 +425,14 @@ export async function performOcr(
           const pdfPageWidth = copiedPage.getWidth();
           const pdfPageHeight = copiedPage.getHeight();
           scaleOcrPageToPdfPoints(ocrPage, pdfPageWidth, pdfPageHeight);
+          if (skew) {
+            copiedPage.pushOperators(
+              pushGraphicsState(),
+              concatTransformationMatrix(
+                ...unskewMatrix(skew, pdfPageWidth, pdfPageHeight)
+              )
+            );
+          }
           const drawStats = drawOcrTextLayer(
             copiedPage,
             ocrPage,
@@ -424,6 +440,7 @@ export async function performOcr(
             primaryFont,
             latinFont
           );
+          if (skew) copiedPage.pushOperators(popGraphicsState());
           if (drawStats.droppedWords > 0 || drawStats.droppedSpaces > 0) {
             warnings.push({
               page: i,
