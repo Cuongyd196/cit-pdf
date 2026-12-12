@@ -79,7 +79,7 @@ export interface StudioTool {
    * Opens the full editor (EmbedPDF) over the document instead of a form;
    * such a tool has no apply of its own.
    */
-  opensEditor?: true;
+  opensEditor?: true | 'text';
   /**
    * Makes a new file from the document (saved through "Save as") instead of
    * changing it; the document and its history stay as they are.
@@ -229,6 +229,17 @@ export const STUDIO_TOOLS: StudioTool[] = [
     opensEditor: true,
     apply() {
       return Promise.reject(new Error('Edits are made in the editor'));
+    },
+  },
+  {
+    id: 'edit-text',
+    icon: 'text-aa',
+    name: 'studioEditText',
+    hint: 'studioEditTextHint',
+    fields: [],
+    opensEditor: 'text',
+    apply() {
+      return Promise.reject(new Error('Edits are made in the text editor'));
     },
   },
   {

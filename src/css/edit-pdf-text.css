@@ -2361,3 +2361,18 @@
     z-index: 55;
   }
 }
+
+/* Opened inside the desktop viewer: the viewer has the sidebar, the status
+   bar, the file actions and Done/Cancel; only the editor shows. */
+html.cit-embedded-editor body {
+  padding: 0 !important;
+}
+html.cit-embedded-editor
+  :is(#desktop-sidebar, #desktop-statusbar, #uploader, #tool-landing) {
+  display: none !important;
+}
+html.cit-embedded-editor
+  #text-editor-app
+  :is(#exitEditor, label[for='file'], #save) {
+  display: none !important;
+}

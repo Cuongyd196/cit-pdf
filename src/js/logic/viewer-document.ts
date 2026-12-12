@@ -16,6 +16,8 @@ export interface ViewerDocuments {
   pageCount(file: File): number | null;
   /** Prints the tab on screen, as the viewer's own print button does. */
   print(): void;
+  /** The page (1-based) the tab on screen shows; 1 before it has loaded. */
+  currentPage(): number;
   /** Shows this page (1-based) of the tab on screen. */
   goToPage(page: number): void;
   /**

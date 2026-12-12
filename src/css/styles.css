@@ -3508,6 +3508,10 @@ html[data-theme='light'] body:has(#desktop-sidebar) ::placeholder {
   height: 100%;
 }
 
+.studio-edit-frame {
+  @apply absolute inset-0 block border-0;
+}
+
 .studio-edit-loading {
   @apply flex items-center justify-center text-sm text-gray-400;
 }

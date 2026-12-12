@@ -362,6 +362,11 @@ provideViewerDocuments({
     return app?.pdfDocument ? (app.pagesCount ?? null) : null;
   },
   print: () => activeTab?.iframe.contentWindow?.print(),
+  currentPage: () => {
+    const app = (activeTab?.iframe.contentWindow as ViewerWindow | null)
+      ?.PDFViewerApplication;
+    return app?.pdfDocument ? (app.page ?? 1) : 1;
+  },
   goToPage: (page) => {
     const app = (activeTab?.iframe.contentWindow as ViewerWindow | null)
       ?.PDFViewerApplication;

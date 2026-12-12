@@ -240,7 +240,7 @@ export function createRibbon(options: RibbonOptions): Ribbon {
     if (command.action.kind !== 'studio' || !studio) return false;
     return (
       studio.shownTool() === command.action.tool ||
-      (command.action.tool === 'edit' && studio.isEditing())
+      studio.editingTool() === command.action.tool
     );
   }
 

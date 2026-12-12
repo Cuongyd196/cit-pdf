@@ -176,7 +176,16 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
     action: { kind: 'studio', tool: 'flatten' },
     standsFor: ['flatten-pdf'],
   },
-  page('edit-pdf-text', 'edit', true),
+  {
+    id: 'edit-text',
+    tab: 'edit',
+    icon: 'text-aa',
+    label: 'studioEditText',
+    hint: 'studioEditTextHint',
+    action: { kind: 'studio', tool: 'edit-text' },
+    standsFor: ['edit-pdf-text'],
+    group: true,
+  },
   page('sign-pdf', 'edit'),
   page('header-footer', 'edit'),
 

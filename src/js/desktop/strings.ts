@@ -199,6 +199,11 @@ const STRINGS = {
     studioEditHint:
       'Chữ, tô sáng, gạch, hình vẽ, ảnh, che nội dung ngay trên trang',
     studioEditDoneHint: 'Bấm Xong để đưa thay đổi vào lịch sử',
+    studioEditText: 'Sửa chữ',
+    studioEditTextHint: 'Sửa chữ có sẵn ngay trên trang, giữ font và cỡ chữ',
+    studioEditTextDiscardTitle: 'Bỏ các chỗ vừa sửa?',
+    studioEditTextDiscardBody:
+      'Những chỗ sửa chữ trong {name} chưa bấm Xong sẽ mất.',
     studioEditDone: 'Xong',
     studioEditLoading: 'Đang mở trình chỉnh sửa…',
     studioInsert: 'Chèn PDF khác vào',
@@ -593,6 +598,12 @@ const STRINGS = {
     studioEditHint:
       'Text, highlight, strike, shapes, images, redaction on the page',
     studioEditDoneHint: 'Press Done to add the changes to the history',
+    studioEditText: 'Edit text',
+    studioEditTextHint:
+      'Change existing text on the page, keeping its font and size',
+    studioEditTextDiscardTitle: 'Discard the text edits?',
+    studioEditTextDiscardBody:
+      'The text edits to {name} made since Done will be lost.',
     studioEditDone: 'Done',
     studioEditLoading: 'Opening the editor…',
     studioInsert: 'Insert another PDF',

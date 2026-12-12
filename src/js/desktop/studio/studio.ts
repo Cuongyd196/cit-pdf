@@ -23,7 +23,12 @@ import {
 } from '../../logic/view-pdf-events.js';
 import { getBridge, type OpenedFile, type SaveMode } from '../bridge.js';
 import { confirmOverwrite, overwriteConfirmed } from '../confirm-overwrite.js';
-import { ds } from '../strings.js';
+import { ds, type DesktopStringKey } from '../strings.js';
+import {
+  EMBED_MESSAGE,
+  isEmbedMessage,
+  type EmbedMessage,
+} from '../../logic/embedded-text-editor.js';
 import {
   exportEmbedEditorPdf,
   startEmbedEditor,
@@ -55,6 +60,8 @@ export interface StudioApi {
   /** The tool in the open drawer, or null. */
   shownTool(): string | null;
   isEditing(): boolean;
+  /** The tool whose editor is open over the document, or null. */
+  editingTool(): string | null;
   isBusy(): boolean;
   /**
    * The document on screen to read from, edits included, without loading a
@@ -144,7 +151,13 @@ function search(query: string): StudioTool[] {
 }
 
 /** Asked before a tab with unsaved changes closes. */
-function confirmDiscard(name: string): Promise<boolean> {
+function confirmDiscard(
+  name: string,
+  texts: { title: DesktopStringKey; body: DesktopStringKey } = {
+    title: 'studioDiscardTitle',
+    body: 'studioDiscardBody',
+  }
+): Promise<boolean> {
   document.getElementById('studio-confirm-discard')?.remove();
   return new Promise((resolve) => {
     const overlay = make(
@@ -158,17 +171,13 @@ function confirmDiscard(name: string): Promise<boolean> {
     );
     dialog.setAttribute('role', 'dialog');
     dialog.setAttribute('aria-modal', 'true');
-    const title = make(
-      'h2',
-      'text-lg font-bold text-white',
-      ds('studioDiscardTitle')
-    );
+    const title = make('h2', 'text-lg font-bold text-white', ds(texts.title));
     title.id = 'studio-confirm-discard-title';
     dialog.setAttribute('aria-labelledby', title.id);
     const body = make(
       'p',
       'mt-2 text-sm text-gray-300',
-      ds('studioDiscardBody', { name })
+      ds(texts.body, { name })
     );
     const actions = make('div', 'mt-6 flex justify-end gap-2');
     const stay = make(
@@ -229,8 +238,11 @@ export async function initStudio(
   // The full editor, open over one document's viewer.
   let editing: {
     file: File;
+    tool: StudioTool;
     host: HTMLElement;
     registry: Awaited<ReturnType<typeof startEmbedEditor>>['registry'] | null;
+    /** The text editor's frame (edit-pdf-text.html), for Edit text. */
+    frame: TextEditorFrame | null;
     drawerWasOpen: boolean;
   } | null = null;
 
@@ -239,7 +251,7 @@ export async function initStudio(
   const toolById = (id: string) => STUDIO_TOOLS.find((t) => t.id === id);
   const openTool = (next: StudioTool, preset?: StudioValues) => {
     if (next.opensEditor) {
-      void startEditing();
+      void startEditing(next);
       return;
     }
     // Its button again closes the drawer.
@@ -475,7 +487,7 @@ export async function initStudio(
   }
 
   function pick(next: StudioTool): void {
-    if (next.opensEditor) void startEditing();
+    if (next.opensEditor) void startEditing(next);
     else showTool(next);
   }
 
@@ -491,21 +503,24 @@ export async function initStudio(
   }
 
   /**
-   * Opens the full editor over the document on screen, on its current
-   * version. "Done" makes what was edited one step of the history.
+   * Opens an editor over the document on screen, on its current version:
+   * the full editor (EmbedPDF) for Edit & mark up, the text editor for Edit
+   * text. "Done" makes what was edited one step of the history; the page
+   * stays where it was.
    */
-  async function startEditing(): Promise<void> {
+  async function startEditing(which: StudioTool): Promise<void> {
     const file = docs.active();
     const container = document.getElementById('pdf-viewer-container');
     if (!file || !container || busy || editing) return;
     const history = await historyFor(file);
+    const startPage = docs.currentPage();
 
     const host = make('div', 'studio-edit');
     const bar = make('div', 'studio-edit-bar');
     const title = make('div', 'studio-edit-title');
     title.append(
-      icon('pencil-simple-line'),
-      make('span', 'font-semibold text-white', ds('studioEdit')),
+      icon(which.icon),
+      make('span', 'font-semibold text-white', ds(which.name)),
       make('span', 'studio-edit-hint', ds('studioEditDoneHint'))
     );
     const note = make('span', 'studio-edit-note');
@@ -518,20 +533,42 @@ export async function initStudio(
     done.addEventListener('click', () => void finishEditing(true));
     bar.append(title, note, cancel, done);
     const area = make('div', 'studio-edit-body');
-    area.append(make('p', 'studio-edit-loading', ds('studioEditLoading')));
+    const loading = make('p', 'studio-edit-loading', ds('studioEditLoading'));
+    area.append(loading);
     host.append(bar, area);
     container.append(host);
 
     editing = {
       file,
+      tool: which,
       host,
       registry: null,
+      frame: null,
       drawerWasOpen: !drawer!.hidden,
     };
     setOpen(false);
     // Until "Done", leaving or closing the tab asks first.
     docs.setDirty(file, true);
     render();
+
+    if (which.opensEditor === 'text') {
+      const session = editing;
+      session.frame = openTextEditorFrame(area, {
+        bytes: history.current,
+        name: file.name,
+        page: startPage,
+        onOpened: () => loading.remove(),
+        onFailed: () => {
+          note.textContent = ds('studioFailed');
+        },
+        // Ctrl+S inside the editor: as Done.
+        onSavedUnasked: (bytes, changed) =>
+          void takeEdits(session, bytes, changed),
+      });
+      render();
+      return;
+    }
+
     try {
       const started = await startEmbedEditor(area, {
         fileName: file.name,
@@ -568,15 +605,49 @@ export async function initStudio(
   async function finishEditing(keep: boolean): Promise<void> {
     const session = editing;
     if (!session || busy) return;
+    const note = session.host.querySelector('.studio-edit-note');
+
+    if (session.frame) {
+      const frame = session.frame;
+      if (!keep) {
+        const changed = await frame.isDirty();
+        if (editing !== session) return;
+        if (
+          changed &&
+          !(await confirmDiscard(session.file.name, {
+            title: 'studioEditTextDiscardTitle',
+            body: 'studioEditTextDiscardBody',
+          }))
+        ) {
+          return;
+        }
+        closeEditing(session);
+        return;
+      }
+      busy = true;
+      render();
+      if (note) note.textContent = ds('studioApplying');
+      try {
+        const result = await frame.save();
+        busy = false;
+        await takeEdits(session, result.bytes, result.changed);
+      } catch (e) {
+        console.error('[Studio] Could not take the text edits:', e);
+        if (note) note.textContent = ds('studioFailed');
+        busy = false;
+        render();
+      }
+      return;
+    }
+
     const history = histories.get(session.file);
     if (keep && session.registry && history) {
       busy = true;
       render();
-      const note = session.host.querySelector('.studio-edit-note');
       if (note) note.textContent = ds('studioApplying');
       try {
         const bytes = await exportEmbedEditorPdf(session.registry);
-        history.push(ds('studioEdit'), bytes);
+        history.push(ds(session.tool.name), bytes);
         editing = null;
         session.host.remove();
         await show(session.file, bytes);
@@ -589,11 +660,45 @@ export async function initStudio(
       } finally {
         busy = false;
       }
+      if (session.drawerWasOpen) setOpen(true);
+      render();
     } else {
-      editing = null;
-      session.host.remove();
-      docs.setDirty(session.file, history?.dirty ?? false);
+      closeEditing(session);
     }
+  }
+
+  /** Makes the editor's bytes a step of the history, then leaves it. */
+  async function takeEdits(
+    session: NonNullable<typeof editing>,
+    bytes: Uint8Array,
+    changed: boolean
+  ): Promise<void> {
+    if (editing !== session) return;
+    const history = histories.get(session.file);
+    if (!changed || !history) {
+      closeEditing(session);
+      return;
+    }
+    busy = true;
+    try {
+      history.push(ds(session.tool.name), bytes);
+      editing = null;
+      session.frame?.dispose();
+      session.host.remove();
+      await show(session.file, bytes);
+    } finally {
+      busy = false;
+    }
+    if (session.drawerWasOpen) setOpen(true);
+    render();
+  }
+
+  /** Leaves the editor without keeping anything. */
+  function closeEditing(session: NonNullable<typeof editing>): void {
+    if (editing === session) editing = null;
+    session.frame?.dispose();
+    session.host.remove();
+    docs.setDirty(session.file, histories.get(session.file)?.dirty ?? false);
     if (session.drawerWasOpen) setOpen(true);
     render();
   }
@@ -825,6 +930,7 @@ export async function initStudio(
     if (pendingSave && !files.includes(pendingSave.file)) pendingSave = null;
     if (editing && !files.includes(editing.file)) {
       // Its tab was closed (the user chose to discard).
+      editing.frame?.dispose();
       editing.host.remove();
       editing = null;
     } else if (editing && docs.active() !== editing.file) {
@@ -888,6 +994,7 @@ export async function initStudio(
     closeDrawer: () => setOpen(false),
     shownTool: () => (drawer.hidden ? null : (tool?.id ?? null)),
     isEditing: () => Boolean(editing),
+    editingTool: () => editing?.tool.id ?? null,
     isBusy: () => busy,
     async view() {
       const file = docs.active();
@@ -934,6 +1041,142 @@ export async function initStudio(
     saveNewFile,
     onChange(listener) {
       listeners.push(listener);
+    },
+  };
+}
+
+/** The text editor open in a frame over the document (Edit text). */
+interface TextEditorFrame {
+  /** Asks the editor for the document with its edits. */
+  save(): Promise<{ bytes: Uint8Array; changed: boolean }>;
+  isDirty(): Promise<boolean>;
+  dispose(): void;
+}
+
+/**
+ * Loads edit-pdf-text.html in embedded mode in `area` and hands it the
+ * document (see embedded-text-editor.ts for the messages).
+ */
+function openTextEditorFrame(
+  area: HTMLElement,
+  options: {
+    bytes: Uint8Array;
+    name: string;
+    page: number;
+    onOpened(): void;
+    onFailed(): void;
+    onSavedUnasked(bytes: Uint8Array, changed: boolean): void;
+  }
+): TextEditorFrame {
+  const frame = document.createElement('iframe');
+  frame.className = 'studio-edit-frame';
+  frame.title = options.name;
+  frame.src = `${import.meta.env.BASE_URL}edit-pdf-text.html?embed=1`;
+  // Shown once the document is open; "Opening the editor…" until then.
+  frame.style.visibility = 'hidden';
+  area.append(frame);
+
+  let saving: {
+    resolve(result: { bytes: Uint8Array; changed: boolean }): void;
+    reject(error: Error): void;
+  } | null = null;
+  let asking: ((changed: boolean) => void) | null = null;
+  let opened = false;
+  let failed = false;
+
+  const post = (message: EmbedMessage, transfer: Transferable[] = []) =>
+    frame.contentWindow?.postMessage(message, window.location.origin, transfer);
+
+  const onMessage = (event: MessageEvent) => {
+    if (event.source !== frame.contentWindow) return;
+    if (event.origin !== window.location.origin) return;
+    const message = event.data;
+    if (!isEmbedMessage(message)) return;
+    switch (message.kind) {
+      case 'ready': {
+        const copy = options.bytes.slice();
+        post(
+          {
+            type: EMBED_MESSAGE,
+            kind: 'open',
+            bytes: copy.buffer,
+            name: options.name,
+            page: options.page,
+          },
+          [copy.buffer]
+        );
+        break;
+      }
+      case 'opened':
+        opened = true;
+        frame.style.visibility = '';
+        options.onOpened();
+        frame.contentWindow?.focus();
+        break;
+      case 'failed':
+        failed = true;
+        frame.style.visibility = '';
+        options.onFailed();
+        break;
+      case 'saved': {
+        const result = {
+          bytes: new Uint8Array(message.bytes),
+          changed: message.changed,
+        };
+        if (saving) {
+          saving.resolve(result);
+          saving = null;
+        } else options.onSavedUnasked(result.bytes, result.changed);
+        break;
+      }
+      case 'dirty':
+        asking?.(message.changed);
+        asking = null;
+        break;
+    }
+  };
+  window.addEventListener('message', onMessage);
+
+  return {
+    save() {
+      if (!opened || failed) {
+        return Promise.resolve({ bytes: options.bytes, changed: false });
+      }
+      return new Promise((resolve, reject) => {
+        const timer = window.setTimeout(() => {
+          saving = null;
+          reject(new Error('The text editor did not answer'));
+        }, 120000);
+        saving = {
+          resolve: (result) => {
+            window.clearTimeout(timer);
+            resolve(result);
+          },
+          reject,
+        };
+        post({ type: EMBED_MESSAGE, kind: 'save' });
+      });
+    },
+    isDirty() {
+      if (!opened || failed) return Promise.resolve(false);
+      return new Promise((resolve) => {
+        const timer = window.setTimeout(() => {
+          asking = null;
+          // No answer: assume there is something to lose.
+          resolve(true);
+        }, 5000);
+        asking = (changed) => {
+          window.clearTimeout(timer);
+          resolve(changed);
+        };
+        post({ type: EMBED_MESSAGE, kind: 'dirty?' });
+      });
+    },
+    dispose() {
+      window.removeEventListener('message', onMessage);
+      saving?.reject(new Error('Closed'));
+      saving = null;
+      frame.remove();
     },
   };
 }
