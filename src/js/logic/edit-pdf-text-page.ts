@@ -15,7 +15,7 @@ import {
   isEmbedMessage,
   isEmbeddedEditor,
   type EmbedMessage,
-} from './embedded-text-editor.js';
+} from './embedded-editor.js';
 
 interface DocDescription {
   meta: { name: string; size: number; source?: string } | null;
@@ -697,7 +697,7 @@ async function launchEditor(file: File, startPage = 1): Promise<boolean> {
   return ok;
 }
 
-// ---- Embedded in the desktop viewer (see embedded-text-editor.ts)
+// ---- Embedded in the desktop viewer (see embedded-editor.ts)
 
 const embedded = isEmbeddedEditor();
 // Set when a save handed bytes back without the editor's own dirty flag

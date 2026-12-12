@@ -1,9 +1,8 @@
 import { showLoader, hideLoader, showAlert } from '../ui.js';
 import { downloadFile, formatBytes } from '../utils/helpers.js';
 import { createIcons, icons } from 'lucide';
-import { loadPyMuPDFMainThread } from '../utils/pymupdf-loader.js';
 import { loadPdfWithPasswordPrompt } from '../utils/password-prompt.js';
-import * as XLSX from 'xlsx';
+import { pdfTablesToXlsx, XLSX_TYPE } from '../utils/pdf-to-xlsx.js';
 let file: File | null = null;
 
 const updateUI = () => {
@@ -61,74 +60,28 @@ async function convert() {
     return;
   }
 
-  showLoader('Loading Engine...');
-
   try {
-    const pymupdf = await loadPyMuPDFMainThread();
-
-    hideLoader();
     const pwResult = await loadPdfWithPasswordPrompt(file);
     if (!pwResult) return;
     pwResult.pdf.destroy();
     file = pwResult.file;
 
     showLoader('Extracting tables...');
-
-    const doc = await pymupdf.open(file);
-    const pageCount = doc.pageCount;
     const baseName = file.name.replace(/\.[^/.]+$/, '');
-
-    interface TableData {
-      page: number;
-      rows: (string | null)[][];
-    }
-
-    const allTables: TableData[] = [];
-
-    for (let i = 0; i < pageCount; i++) {
-      showLoader(`Scanning page ${i + 1} of ${pageCount}...`);
-      const page = doc.getPage(i);
-      const tables = page.findTables();
-
-      tables.forEach((table) => {
-        allTables.push({
-          page: i + 1,
-          rows: table.rows,
-        });
-      });
-    }
-
-    if (allTables.length === 0) {
+    const result = await pdfTablesToXlsx(file, (at, total) =>
+      showLoader(`Scanning page ${at} of ${total}...`)
+    );
+    if (!result) {
       showAlert('No Tables Found', 'No tables were detected in this PDF.');
       return;
     }
-
-    showLoader('Creating Excel file...');
-
-    const workbook = XLSX.utils.book_new();
-
-    if (allTables.length === 1) {
-      const worksheet = XLSX.utils.aoa_to_sheet(allTables[0].rows);
-      XLSX.utils.book_append_sheet(workbook, worksheet, 'Table');
-    } else {
-      allTables.forEach((table, idx) => {
-        const sheetName = `Table ${idx + 1} (Page ${table.page})`.substring(
-          0,
-          31
-        );
-        const worksheet = XLSX.utils.aoa_to_sheet(table.rows);
-        XLSX.utils.book_append_sheet(workbook, worksheet, sheetName);
-      });
-    }
-
-    const xlsxData = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
-    const blob = new Blob([xlsxData], {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    });
-    downloadFile(blob, `${baseName}.xlsx`);
+    downloadFile(
+      new Blob([new Uint8Array(result.bytes)], { type: XLSX_TYPE }),
+      `${baseName}.xlsx`
+    );
     showAlert(
       'Success',
-      `Extracted ${allTables.length} table(s) to Excel!`,
+      `Extracted ${result.tables} table(s) to Excel!`,
       'success',
       resetState
     );

@@ -28,6 +28,7 @@ import {
 } from './page-ops.js';
 import { splitPdf } from '../../utils/pdf-operations.js';
 import type { StudioApi } from './studio.js';
+import { StudioInputError } from './tools.js';
 import {
   LARGE_FILE_BYTES,
   type FileReading,
@@ -258,8 +259,14 @@ export function initPageGrid(options: {
     after: PageSelection
   ): Promise<void> {
     const result = await studio.apply(label, edit);
-    if (!result.ok) {
-      note = { text: ds('studioFailed'), error: true };
+    if (result.ok === false) {
+      note = {
+        text:
+          result.error instanceof StudioInputError
+            ? result.error.message
+            : ds('studioFailed'),
+        error: true,
+      };
       renderStatus();
       changed();
       return;

@@ -3512,6 +3512,63 @@ html[data-theme='light'] body:has(#desktop-sidebar) ::placeholder {
   @apply absolute inset-0 block border-0;
 }
 
+/* The sign page opened in that frame: the viewer around it has the sidebar,
+   the file and Done/Cancel; only its image bar and the document show. */
+html.cit-embedded-editor
+  :is(
+    #desktop-sidebar,
+    #desktop-statusbar,
+    #tool-uploader,
+    #signature-editor > div:has(#flatten-signature-toggle),
+    #signature-editor > #process-btn
+  ) {
+  display: none !important;
+}
+
+html.cit-embedded-editor body:has(#signature-editor) {
+  padding: 0 !important;
+}
+
+html.cit-embedded-editor #uploader:has(#signature-editor) {
+  height: 100vh;
+  min-height: 0;
+  padding: 0;
+}
+
+html.cit-embedded-editor #signature-editor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  max-width: none;
+  min-height: 0;
+  margin: 0;
+}
+
+html.cit-embedded-editor #signature-editor > div:has(#sign-image-btn) {
+  margin: 0;
+  border-width: 0 0 1px;
+  border-radius: 0;
+  padding: 0.5rem 0.75rem;
+}
+
+html.cit-embedded-editor #signature-editor > div:has(#sign-image-btn) > p {
+  flex: 1;
+  width: auto;
+  min-width: 12rem;
+}
+
+html.cit-embedded-editor #canvas-container-sign {
+  flex: 1;
+  min-height: 0;
+  height: auto !important;
+  border: 0;
+  border-radius: 0;
+}
+
+.studio-stop {
+  @apply w-full rounded-lg border border-gray-600 px-4 py-2 text-sm font-medium text-gray-200 hover:bg-gray-700 disabled:opacity-60;
+}
+
 .studio-edit-loading {
   @apply flex items-center justify-center text-sm text-gray-400;
 }

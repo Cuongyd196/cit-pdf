@@ -1,5 +1,6 @@
 import { PDFDocument, degrees, rgb, StandardFonts, PageSizes } from 'pdf-lib';
 import { loadPdfDocument } from './load-pdf-document.js';
+import { drawAsShown } from './shown-page.js';
 
 export async function mergePdfs(
   pdfBytesList: Uint8Array[]
@@ -442,102 +443,95 @@ export async function addPageNumbers(
 
   for (let i = 0; i < totalPages; i++) {
     const page = pages[i];
-    const mediaBox = page.getMediaBox();
-    const cropBox = page.getCropBox();
-    const bounds = cropBox || mediaBox;
-    const width = bounds.width;
-    const height = bounds.height;
-    const xOffset = bounds.x || 0;
-    const yOffset = bounds.y || 0;
+    drawAsShown(page, (width, height) => {
+      const pageNumText =
+        options.format === 'page_x_of_y'
+          ? `${i + 1} / ${totalPages}`
+          : `${i + 1}`;
 
-    const pageNumText =
-      options.format === 'page_x_of_y'
-        ? `${i + 1} / ${totalPages}`
-        : `${i + 1}`;
+      const textWidth = helveticaFont.widthOfTextAtSize(
+        pageNumText,
+        options.fontSize
+      );
+      const textHeight = options.fontSize;
 
-    const textWidth = helveticaFont.widthOfTextAtSize(
-      pageNumText,
-      options.fontSize
-    );
-    const textHeight = options.fontSize;
+      const minMargin = 8;
+      const maxMargin = 40;
+      const marginPercentage = 0.04;
 
-    const minMargin = 8;
-    const maxMargin = 40;
-    const marginPercentage = 0.04;
+      const horizontalMargin = Math.max(
+        minMargin,
+        Math.min(maxMargin, width * marginPercentage)
+      );
+      const verticalMargin = Math.max(
+        minMargin,
+        Math.min(maxMargin, height * marginPercentage)
+      );
 
-    const horizontalMargin = Math.max(
-      minMargin,
-      Math.min(maxMargin, width * marginPercentage)
-    );
-    const verticalMargin = Math.max(
-      minMargin,
-      Math.min(maxMargin, height * marginPercentage)
-    );
+      const safeHorizontalMargin = Math.max(
+        horizontalMargin,
+        textWidth / 2 + 3
+      );
+      const safeVerticalMargin = Math.max(verticalMargin, textHeight + 3);
 
-    const safeHorizontalMargin = Math.max(horizontalMargin, textWidth / 2 + 3);
-    const safeVerticalMargin = Math.max(verticalMargin, textHeight + 3);
+      let x = 0,
+        y = 0;
 
-    let x = 0,
-      y = 0;
-
-    switch (options.position) {
-      case 'bottom-center':
-        x =
-          Math.max(
+      switch (options.position) {
+        case 'bottom-center':
+          x = Math.max(
             safeHorizontalMargin,
             Math.min(
               width - safeHorizontalMargin - textWidth,
               (width - textWidth) / 2
             )
-          ) + xOffset;
-        y = safeVerticalMargin + yOffset;
-        break;
-      case 'bottom-left':
-        x = safeHorizontalMargin + xOffset;
-        y = safeVerticalMargin + yOffset;
-        break;
-      case 'bottom-right':
-        x =
-          Math.max(
+          );
+          y = safeVerticalMargin;
+          break;
+        case 'bottom-left':
+          x = safeHorizontalMargin;
+          y = safeVerticalMargin;
+          break;
+        case 'bottom-right':
+          x = Math.max(
             safeHorizontalMargin,
             width - safeHorizontalMargin - textWidth
-          ) + xOffset;
-        y = safeVerticalMargin + yOffset;
-        break;
-      case 'top-center':
-        x =
-          Math.max(
+          );
+          y = safeVerticalMargin;
+          break;
+        case 'top-center':
+          x = Math.max(
             safeHorizontalMargin,
             Math.min(
               width - safeHorizontalMargin - textWidth,
               (width - textWidth) / 2
             )
-          ) + xOffset;
-        y = height - safeVerticalMargin - textHeight + yOffset;
-        break;
-      case 'top-left':
-        x = safeHorizontalMargin + xOffset;
-        y = height - safeVerticalMargin - textHeight + yOffset;
-        break;
-      case 'top-right':
-        x =
-          Math.max(
+          );
+          y = height - safeVerticalMargin - textHeight;
+          break;
+        case 'top-left':
+          x = safeHorizontalMargin;
+          y = height - safeVerticalMargin - textHeight;
+          break;
+        case 'top-right':
+          x = Math.max(
             safeHorizontalMargin,
             width - safeHorizontalMargin - textWidth
-          ) + xOffset;
-        y = height - safeVerticalMargin - textHeight + yOffset;
-        break;
-    }
+          );
+          y = height - safeVerticalMargin - textHeight;
+          break;
+      }
 
-    x = Math.max(xOffset + 3, Math.min(xOffset + width - textWidth - 3, x));
-    y = Math.max(yOffset + 3, Math.min(yOffset + height - textHeight - 3, y));
+      x = Math.max(3, Math.min(width - textWidth - 3, x));
+      y = Math.max(3, Math.min(height - textHeight - 3, y));
 
-    page.drawText(pageNumText, {
-      x,
-      y,
-      font: helveticaFont,
-      size: options.fontSize,
-      color: rgb(options.color.r, options.color.g, options.color.b),
+      page.drawText(pageNumText, {
+        x,
+        y,
+        font: helveticaFont,
+        size: options.fontSize,
+        color: rgb(options.color.r, options.color.g, options.color.b),
+      });
     });
   }
 

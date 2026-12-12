@@ -7,9 +7,7 @@ import {
   getCleanPdfFilename,
 } from '../utils/helpers.js';
 import { createIcons, icons } from 'lucide';
-import JSZip from 'jszip';
-import * as pdfjsLib from 'pdfjs-dist';
-import { PDFPageProxy } from 'pdfjs-dist';
+import { pdfToJpgs } from '../utils/pdf-to-jpgs.js';
 import { t } from '../i18n/i18n';
 import { loadPdfWithPasswordPrompt } from '../utils/password-prompt.js';
 import '../utils/setup-pdf-worker.js';
@@ -111,23 +109,11 @@ async function convert() {
     ) as HTMLInputElement;
     const quality = qualityInput ? parseFloat(qualityInput.value) : 0.9;
 
-    if (pdf.numPages === 1) {
-      const page = await pdf.getPage(1);
-      const blob = await renderPage(page, quality);
-      downloadFile(blob, getCleanPdfFilename(files[0].name) + '.jpg');
-    } else {
-      const zip = new JSZip();
-      for (let i = 1; i <= pdf.numPages; i++) {
-        const page = await pdf.getPage(i);
-        const blob = await renderPage(page, quality);
-        if (blob) {
-          zip.file(`page_${i}.jpg`, blob);
-        }
-      }
-
-      const zipBlob = await zip.generateAsync({ type: 'blob' });
-      downloadFile(zipBlob, getCleanPdfFilename(files[0].name) + '_jpgs.zip');
-    }
+    const { blob, zipped } = await pdfToJpgs(pdf, { quality });
+    downloadFile(
+      blob,
+      getCleanPdfFilename(files[0].name) + (zipped ? '_jpgs.zip' : '.jpg')
+    );
 
     showAlert(
       t('common.success'),
@@ -143,28 +129,6 @@ async function convert() {
   } finally {
     hideLoader();
   }
-}
-
-async function renderPage(
-  page: PDFPageProxy,
-  quality: number
-): Promise<Blob | null> {
-  const viewport = page.getViewport({ scale: 2.0 });
-  const canvas = document.createElement('canvas');
-  const context = canvas.getContext('2d');
-  canvas.height = viewport.height;
-  canvas.width = viewport.width;
-
-  await page.render({
-    canvasContext: context!,
-    viewport: viewport,
-    canvas,
-  }).promise;
-
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, 'image/jpeg', quality)
-  );
-  return blob;
 }
 
 document.addEventListener('DOMContentLoaded', () => {

@@ -9,7 +9,7 @@ import { loadPdfWithPasswordPrompt } from '../utils/password-prompt.js';
 import { getLanguageFromUrl, t } from '../i18n/i18n';
 import { loadPdfDocument } from '../utils/load-pdf-document.js';
 import { flattenAnnotations } from '../utils/flatten-annotations.js';
-import { pdfjsLocale } from './pdf-viewer-chrome.js';
+import { applyViewerChrome, pdfjsLocale } from './pdf-viewer-chrome.js';
 import {
   drawSignImages,
   prepareSignImage,
@@ -22,6 +22,12 @@ import {
   saveSignImage,
   type SavedSignImage,
 } from './sign-library.js';
+import {
+  EMBED_MESSAGE,
+  isEmbedMessage,
+  isEmbeddedEditor,
+  type EmbedMessage,
+} from './embedded-editor.js';
 import type { SignState, PDFViewerWindow } from '@/types';
 
 interface ViewerOptions {
@@ -71,10 +77,18 @@ const signState: SignState = {
   blobUrl: null,
 };
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initializePage);
-} else {
+// Opened inside the desktop viewer (see embedded-editor.ts).
+const embedded = isEmbeddedEditor();
+
+function start() {
   initializePage();
+  if (embedded) setupEmbedded();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', start);
+} else {
+  start();
 }
 
 function initializePage() {
@@ -278,6 +292,17 @@ async function setupSignTool() {
         const style = doc.createElement('style');
         style.textContent = OVERLAY_CSS;
         doc.head.append(style);
+        if (embedded) {
+          // The same look as the viewer it opened over.
+          doc.documentElement.classList.add('cit-signing');
+          void applyViewerChrome(iframe, {
+            fileName: signState.file?.name ?? '',
+            closeLabel: '',
+            twoPagesLabel: t('tools:viewPdf.twoPages'),
+            onClose: () => {},
+            inApp: true,
+          });
+        }
         routeSignatureImages(doc);
         routeViewerSave(viewerWindow, doc);
         trackSelection(doc);
@@ -300,6 +325,9 @@ async function setupSignTool() {
           // PDF.js's image editor fails when saving; images go through
           // "Insert signature or stamp" above the viewer instead.
           doc.getElementById('editorStamp')?.setAttribute('hidden', '');
+          // In the viewer, signing starts with nothing armed: a drag over the
+          // page should not leave a highlight.
+          if (embedded) return;
           try {
             const highlightBtn = doc.getElementById(
               'editorHighlightButton'
@@ -326,7 +354,79 @@ async function setupSignTool() {
   };
 }
 
+/**
+ * A drawing still under way belongs to the document only once PDF.js leaves
+ * its drawing mode: saved before that, the last strokes would be lost.
+ */
+async function finishDrawing(): Promise<void> {
+  const app = (
+    signState.viewerIframe?.contentWindow as
+      | (PDFViewerWindow & {
+          PDFViewerApplication?: {
+            pdfViewer?: { annotationEditorMode?: number };
+          };
+        })
+      | null
+  )?.PDFViewerApplication;
+  // 0: no editor chosen; -1: editors off.
+  const mode = () => app?.pdfViewer?.annotationEditorMode ?? 0;
+  if (!app?.eventBus || mode() <= 0) return;
+  app.eventBus.dispatch('switchannotationeditormode', {
+    source: null,
+    mode: 0,
+  });
+  for (let i = 0; i < 40 && mode() > 0; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  // The mode changes first, the drawing is added right after.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
+/** The document with its signatures: PDF.js's own and the placed images. */
+async function buildSignedPdf(flatten: boolean): Promise<Uint8Array> {
+  const app = (signState.viewerIframe?.contentWindow as PDFViewerWindow | null)
+    ?.PDFViewerApplication;
+  if (!app?.pdfDocument) throw new Error('The PDF viewer is not ready');
+  await finishDrawing();
+  const rawPdfBytes = await app.pdfDocument.saveDocument(
+    app.pdfDocument.annotationStorage
+  );
+  const pdfBytes = await drawSignImages(
+    new Uint8Array(rawPdfBytes),
+    placedImages.map((item) => ({
+      pageIndex: item.pageIndex,
+      x: item.x,
+      y: item.y,
+      width: item.width,
+      height: item.height,
+      png: item.image.png,
+    }))
+  );
+  if (!flatten) return pdfBytes;
+
+  const pdfDoc = await loadPdfDocument(pdfBytes);
+  try {
+    pdfDoc.getForm().flatten();
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!msg.includes('getForm')) {
+      throw e;
+    }
+  }
+  try {
+    flattenAnnotations(pdfDoc);
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.warn('Could not flatten annotations:', msg);
+  }
+  return new Uint8Array(await pdfDoc.save());
+}
+
 async function applyAndSaveSignatures() {
+  if (embedded) {
+    await handBack();
+    return;
+  }
   if (!signState.viewerReady || !signState.viewerIframe) {
     showAlert('Viewer not ready', 'Please wait for the PDF viewer to load.');
     return;
@@ -340,72 +440,30 @@ async function applyAndSaveSignatures() {
       return;
     }
 
-    const app = viewerWindow.PDFViewerApplication;
     const flattenCheckbox = document.getElementById(
       'flatten-signature-toggle'
     ) as HTMLInputElement | null;
-    const shouldFlatten = flattenCheckbox?.checked;
+    const shouldFlatten = Boolean(flattenCheckbox?.checked);
 
     showLoader(
       shouldFlatten ? 'Flattening and saving PDF...' : 'Saving signed PDF...'
     );
-    const rawPdfBytes = await app.pdfDocument.saveDocument(
-      app.pdfDocument.annotationStorage
+    const pdfBytes = await buildSignedPdf(shouldFlatten);
+    downloadFile(
+      new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }),
+      signState.file?.name || 'document.pdf'
     );
-    const pdfBytes = await drawSignImages(
-      new Uint8Array(rawPdfBytes),
-      placedImages.map((item) => ({
-        pageIndex: item.pageIndex,
-        x: item.x,
-        y: item.y,
-        width: item.width,
-        height: item.height,
-        png: item.image.png,
-      }))
-    );
-
-    if (shouldFlatten) {
-      const pdfDoc = await loadPdfDocument(pdfBytes);
-      try {
-        pdfDoc.getForm().flatten();
-      } catch (e: unknown) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (!msg.includes('getForm')) {
-          throw e;
-        }
-      }
-      try {
-        flattenAnnotations(pdfDoc);
-      } catch (e: unknown) {
-        const msg = e instanceof Error ? e.message : String(e);
-        console.warn('Could not flatten annotations:', msg);
-      }
-      const flattenedPdfBytes = await pdfDoc.save();
-
-      const blob = new Blob([new Uint8Array(flattenedPdfBytes)], {
-        type: 'application/pdf',
-      });
-      downloadFile(blob, signState.file?.name || 'document.pdf');
-
-      hideLoader();
-      showAlert('Success', 'Signed PDF saved successfully!', 'success', () => {
+    hideLoader();
+    showAlert(
+      'Success',
+      shouldFlatten
+        ? 'Signed PDF saved successfully!'
+        : 'Signed PDF downloaded successfully!',
+      'success',
+      () => {
         resetState();
-      });
-    } else {
-      downloadFile(
-        new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }),
-        signState.file?.name || 'document.pdf'
-      );
-      hideLoader();
-      showAlert(
-        'Success',
-        'Signed PDF downloaded successfully!',
-        'success',
-        () => {
-          resetState();
-        }
-      );
-    }
+      }
+    );
   } catch (error) {
     console.error('Failed to export the signed PDF:', error);
     hideLoader();
@@ -414,6 +472,110 @@ async function applyAndSaveSignatures() {
       'Could not export the signed PDF. Please try again.'
     );
   }
+}
+
+// ---- Embedded in the desktop viewer (see embedded-editor.ts)
+
+function postToViewer(message: EmbedMessage, transfer: Transferable[] = []) {
+  window.parent.postMessage(message, window.location.origin, transfer);
+}
+
+/** Whether anything was signed, drawn or filled in since the file opened. */
+function hasEdits(): boolean {
+  if (placedImages.length > 0) return true;
+  const storage = (
+    signState.viewerIframe?.contentWindow as PDFViewerWindow | null
+  )?.PDFViewerApplication?.pdfDocument?.annotationStorage as
+    | { serializable?: { map?: Map<string, unknown> | null } }
+    | undefined;
+  return (storage?.serializable?.map?.size ?? 0) > 0;
+}
+
+/** Hands the signed document to the viewer, which adds it to its history. */
+async function handBack(): Promise<void> {
+  try {
+    await finishDrawing();
+    const changed = hasEdits();
+    const bytes = changed
+      ? (await buildSignedPdf(false)).slice()
+      : new Uint8Array();
+    postToViewer(
+      { type: EMBED_MESSAGE, kind: 'saved', bytes: bytes.buffer, changed },
+      [bytes.buffer]
+    );
+  } catch (error) {
+    console.error('Failed to export the signed PDF:', error);
+    postToViewer({ type: EMBED_MESSAGE, kind: 'failed' });
+  }
+}
+
+/** Opens the viewer's document on the page the reader was on. */
+async function openEmbedded(file: File, page: number): Promise<boolean> {
+  const loaded = await loadPdfWithPasswordPrompt(file);
+  if (!loaded) return false;
+  void loaded.pdf.destroy();
+  signState.file = loaded.file;
+  await setupSignTool();
+  for (let waited = 0; waited < 60000; waited += 100) {
+    const app = (
+      signState.viewerIframe?.contentWindow as
+        | (PDFViewerWindow & {
+            PDFViewerApplication?: {
+              page?: number;
+              pagesCount?: number;
+              pdfViewer?: { pagesPromise?: Promise<unknown> | null };
+            };
+          })
+        | null
+    )?.PDFViewerApplication;
+    if (signState.viewerReady && app?.pdfDocument && app.pagesCount) {
+      // After PDF.js has gone back to where it last was in this document.
+      // It waits for a first page to be drawn, which may not happen while
+      // the frame is still covered, so not for long.
+      await Promise.race([
+        app.pdfViewer?.pagesPromise,
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
+      app.page = page;
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
+
+function setupEmbedded() {
+  document.documentElement.classList.add('cit-embedded-editor');
+  window.addEventListener('message', (event) => {
+    if (event.source !== window.parent) return;
+    if (event.origin !== window.location.origin) return;
+    const message = event.data;
+    if (!isEmbedMessage(message)) return;
+    if (message.kind === 'open') {
+      const file = new File([message.bytes], message.name, {
+        type: 'application/pdf',
+      });
+      void openEmbedded(file, message.page)
+        .catch((error) => {
+          console.error('Could not open the document to sign:', error);
+          return false;
+        })
+        .then((ok) =>
+          postToViewer({ type: EMBED_MESSAGE, kind: ok ? 'opened' : 'failed' })
+        );
+    } else if (message.kind === 'save') {
+      void handBack();
+    } else if (message.kind === 'dirty?') {
+      void finishDrawing().then(() =>
+        postToViewer({
+          type: EMBED_MESSAGE,
+          kind: 'dirty',
+          changed: hasEdits(),
+        })
+      );
+    }
+  });
+  postToViewer({ type: EMBED_MESSAGE, kind: 'ready' });
 }
 
 function resetState() {

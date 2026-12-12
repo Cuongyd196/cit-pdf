@@ -299,7 +299,7 @@ const init = async () => {
 
   // A tool page opened inside the viewer (the text editor) has the
   // viewer's chrome around it already.
-  const { isEmbeddedEditor } = await import('./logic/embedded-text-editor.js');
+  const { isEmbeddedEditor } = await import('./logic/embedded-editor.js');
   if (__DESKTOP__ && !isEmbeddedEditor()) {
     // The menu bar and native dialogs live in the main process.
     window.bentoDesktop?.setLanguage?.(document.documentElement.lang);

@@ -28,11 +28,12 @@ import {
   EMBED_MESSAGE,
   isEmbedMessage,
   type EmbedMessage,
-} from '../../logic/embedded-text-editor.js';
+} from '../../logic/embedded-editor.js';
 import {
   exportEmbedEditorPdf,
   startEmbedEditor,
 } from '../../logic/embed-editor.js';
+import { needsPassword } from '../../utils/pdf-encryption-check.js';
 import { EditHistory } from './history.js';
 import {
   STUDIO_TOOLS,
@@ -233,6 +234,8 @@ export async function initStudio(
   const histories = new Map<File, EditHistory>();
   let tool: StudioTool | null = null;
   let busy = false;
+  // Stops the work under way, for a tool that can be stopped.
+  let stopper: AbortController | null = null;
   let pendingSave: { file: File; bytes: Uint8Array } | null = null;
   let message: { text: string; error: boolean } | null = null;
   // The full editor, open over one document's viewer.
@@ -241,8 +244,8 @@ export async function initStudio(
     tool: StudioTool;
     host: HTMLElement;
     registry: Awaited<ReturnType<typeof startEmbedEditor>>['registry'] | null;
-    /** The text editor's frame (edit-pdf-text.html), for Edit text. */
-    frame: TextEditorFrame | null;
+    /** The tool page's frame, for Edit text and Sign. */
+    frame: EditorFrame | null;
     drawerWasOpen: boolean;
   } | null = null;
 
@@ -380,6 +383,7 @@ export async function initStudio(
             : 'studio-input'
       );
       input.type = field.kind;
+      if (field.kind === 'password') input.autocomplete = 'new-password';
       if (field.kind === 'file') input.accept = '.pdf,application/pdf';
       if (field.kind === 'number') {
         input.min = String(field.min);
@@ -464,7 +468,17 @@ export async function initStudio(
     const apply = make('button', 'studio-apply');
     apply.type = 'submit';
     apply.textContent = ds('studioApply');
-    form.append(note, apply);
+    const stop = make('button', 'studio-stop', ds('studioStop'));
+    stop.type = 'button';
+    stop.hidden = true;
+    stop.addEventListener('click', () => {
+      stopper?.abort();
+      // It may still be downloading the engine it needs.
+      void bridge!.cancelModuleDownloads?.();
+      message = { text: ds('studioStopping'), error: false };
+      render();
+    });
+    form.append(note, apply, stop);
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       const values: StudioValues = {};
@@ -551,12 +565,13 @@ export async function initStudio(
     docs.setDirty(file, true);
     render();
 
-    if (which.opensEditor === 'text') {
+    if (typeof which.opensEditor === 'object') {
       const session = editing;
-      session.frame = openTextEditorFrame(area, {
+      session.frame = openEditorFrame(area, {
+        page: which.opensEditor.page,
         bytes: history.current,
         name: file.name,
-        page: startPage,
+        startPage,
         onOpened: () => loading.remove(),
         onFailed: () => {
           note.textContent = ds('studioFailed');
@@ -615,8 +630,8 @@ export async function initStudio(
         if (
           changed &&
           !(await confirmDiscard(session.file.name, {
-            title: 'studioEditTextDiscardTitle',
-            body: 'studioEditTextDiscardBody',
+            title: 'studioEditDiscardTitle',
+            body: 'studioEditDiscardBody',
           }))
         ) {
           return;
@@ -632,7 +647,7 @@ export async function initStudio(
         busy = false;
         await takeEdits(session, result.bytes, result.changed);
       } catch (e) {
-        console.error('[Studio] Could not take the text edits:', e);
+        console.error('[Studio] Could not take the edits from the frame:', e);
         if (note) note.textContent = ds('studioFailed');
         busy = false;
         render();
@@ -708,6 +723,18 @@ export async function initStudio(
     docs.setDirty(file, histories.get(file)?.dirty ?? false);
   }
 
+  // Whether a version of a document opens only with a password.
+  const locked = new WeakMap<Uint8Array, Promise<boolean>>();
+  function isLocked(history: EditHistory): Promise<boolean> {
+    const bytes = history.current;
+    let answer = locked.get(bytes);
+    if (!answer) {
+      answer = needsPassword(bytes);
+      locked.set(bytes, answer);
+    }
+    return answer;
+  }
+
   async function applyTool(
     which: StudioTool,
     values: StudioValues,
@@ -717,17 +744,27 @@ export async function initStudio(
     if (!file || busy) return;
     busy = true;
     message = null;
+    const stopping = which.canStop ? new AbortController() : null;
+    stopper = stopping;
     render();
     try {
       const history = await historyFor(file);
+      if (!which.takesLocked && (await isLocked(history))) {
+        throw new StudioInputError(ds('studioLocked'));
+      }
       const result = await which.apply(history.current, values, {
         files,
         fileName: file.name,
+        signal: stopping?.signal,
         progress: (text) => {
+          if (stopping?.signal.aborted) return;
           message = { text, error: false };
           render();
         },
       });
+      stopping?.signal.throwIfAborted();
+      // Its tab was closed meanwhile: nowhere to show the result.
+      if (histories.get(file) !== history) return;
       if (which.makesFile) {
         await saveNewFile(
           result.bytes,
@@ -751,12 +788,22 @@ export async function initStudio(
         error: false,
       };
     } catch (e) {
+      if (stopping?.signal.aborted) {
+        message = { text: ds('studioStopped'), error: false };
+        return;
+      }
       if (!(e instanceof StudioInputError)) console.error('[Studio]', e);
       message = {
-        text: e instanceof StudioInputError ? e.message : ds('studioFailed'),
+        text:
+          e instanceof StudioInputError ||
+          // The user said no to the download: say that, not that it failed.
+          (e instanceof Error && e.message === ds('moduleCancelled'))
+            ? e.message
+            : ds('studioFailed'),
         error: true,
       };
     } finally {
+      stopper = null;
       busy = false;
       render();
     }
@@ -906,6 +953,11 @@ export async function initStudio(
       apply.disabled = busy || !file;
       apply.textContent = ds(busy ? 'studioApplying' : 'studioApply');
     }
+    const stop = body.querySelector<HTMLButtonElement>('.studio-stop');
+    if (stop) {
+      stop.hidden = !stopper;
+      stop.disabled = Boolean(stopper?.signal.aborted);
+    }
     const note = body.querySelector<HTMLElement>('.studio-message');
     if (note) {
       const text = message?.text ?? '';
@@ -1026,6 +1078,9 @@ export async function initStudio(
       render();
       try {
         const history = await historyFor(file);
+        if (await isLocked(history)) {
+          throw new StudioInputError(ds('studioLocked'));
+        }
         const bytes = await change(history.current);
         history.push(label, bytes);
         await show(file, bytes);
@@ -1045,8 +1100,8 @@ export async function initStudio(
   };
 }
 
-/** The text editor open in a frame over the document (Edit text). */
-interface TextEditorFrame {
+/** A tool page open in a frame over the document (Edit text, Sign). */
+interface EditorFrame {
   /** Asks the editor for the document with its edits. */
   save(): Promise<{ bytes: Uint8Array; changed: boolean }>;
   isDirty(): Promise<boolean>;
@@ -1054,26 +1109,31 @@ interface TextEditorFrame {
 }
 
 /**
- * Loads edit-pdf-text.html in embedded mode in `area` and hands it the
- * document (see embedded-text-editor.ts for the messages).
+ * Loads a tool page in embedded mode in `area` and hands it the
+ * document (see embedded-editor.ts for the messages).
  */
-function openTextEditorFrame(
+function openEditorFrame(
   area: HTMLElement,
   options: {
+    /** The tool page's file name. */
+    page: string;
     bytes: Uint8Array;
     name: string;
-    page: number;
+    /** Page of the document (1-based) to open on. */
+    startPage: number;
     onOpened(): void;
     onFailed(): void;
     onSavedUnasked(bytes: Uint8Array, changed: boolean): void;
   }
-): TextEditorFrame {
+): EditorFrame {
   const frame = document.createElement('iframe');
   frame.className = 'studio-edit-frame';
   frame.title = options.name;
-  frame.src = `${import.meta.env.BASE_URL}edit-pdf-text.html?embed=1`;
+  frame.src = `${import.meta.env.BASE_URL}${options.page}?embed=1`;
   // Shown once the document is open; "Opening the editor…" until then.
-  frame.style.visibility = 'hidden';
+  // Not visibility: a hidden frame may never draw, and an editor can wait
+  // for its first page.
+  frame.style.opacity = '0';
   area.append(frame);
 
   let saving: {
@@ -1101,7 +1161,7 @@ function openTextEditorFrame(
             kind: 'open',
             bytes: copy.buffer,
             name: options.name,
-            page: options.page,
+            page: options.startPage,
           },
           [copy.buffer]
         );
@@ -1109,13 +1169,18 @@ function openTextEditorFrame(
       }
       case 'opened':
         opened = true;
-        frame.style.visibility = '';
+        frame.style.opacity = '';
         options.onOpened();
         frame.contentWindow?.focus();
         break;
       case 'failed':
+        if (saving) {
+          saving.reject(new Error('The editor could not save'));
+          saving = null;
+          break;
+        }
         failed = true;
-        frame.style.visibility = '';
+        frame.style.opacity = '';
         options.onFailed();
         break;
       case 'saved': {
@@ -1145,14 +1210,17 @@ function openTextEditorFrame(
       return new Promise((resolve, reject) => {
         const timer = window.setTimeout(() => {
           saving = null;
-          reject(new Error('The text editor did not answer'));
+          reject(new Error('The editor did not answer'));
         }, 120000);
         saving = {
           resolve: (result) => {
             window.clearTimeout(timer);
             resolve(result);
           },
-          reject,
+          reject: (error) => {
+            window.clearTimeout(timer);
+            reject(error);
+          },
         };
         post({ type: EMBED_MESSAGE, kind: 'save' });
       });

@@ -186,8 +186,24 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
     standsFor: ['edit-pdf-text'],
     group: true,
   },
-  page('sign-pdf', 'edit'),
-  page('header-footer', 'edit'),
+  {
+    id: 'sign',
+    tab: 'edit',
+    icon: 'pen-nib',
+    label: 'studioSign',
+    hint: 'studioSignHint',
+    action: { kind: 'studio', tool: 'sign' },
+    standsFor: ['sign-pdf'],
+  },
+  {
+    id: 'header-footer',
+    tab: 'edit',
+    icon: 'paragraph',
+    label: 'studioHeaderFooter',
+    hint: 'studioHeaderFooterHint',
+    action: { kind: 'studio', tool: 'header-footer' },
+    standsFor: ['header-footer'],
+  },
 
   // Chuyển đổi
   {
@@ -208,9 +224,35 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
     action: { kind: 'studio', tool: 'to-text' },
     standsFor: ['pdf-to-text'],
   },
-  page('pdf-to-excel', 'convert', true),
-  page('pdf-to-jpg', 'convert'),
-  page('ocr-pdf', 'convert'),
+  {
+    id: 'to-excel',
+    tab: 'convert',
+    icon: 'microsoft-excel-logo',
+    label: 'studioToExcel',
+    hint: 'studioToExcelHint',
+    action: { kind: 'studio', tool: 'to-excel' },
+    standsFor: ['pdf-to-excel'],
+    group: true,
+  },
+  {
+    id: 'to-jpg',
+    tab: 'convert',
+    icon: 'file-image',
+    label: 'studioToJpg',
+    hint: 'studioToJpgHint',
+    action: { kind: 'studio', tool: 'to-jpg' },
+    standsFor: ['pdf-to-jpg'],
+  },
+  {
+    id: 'ocr',
+    tab: 'convert',
+    icon: 'scan',
+    label: 'studioOcr',
+    hint: 'studioOcrHint',
+    action: { kind: 'studio', tool: 'ocr' },
+    standsFor: ['ocr-pdf'],
+    group: true,
+  },
 
   // Tối ưu & bảo mật
   {
@@ -222,11 +264,47 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
     action: { kind: 'studio', tool: 'compress' },
     standsFor: ['compress-pdf'],
   },
-  page('protect-pdf', 'secure', true),
-  page('unlock-pdf', 'secure'),
+  {
+    id: 'protect',
+    tab: 'secure',
+    icon: 'lock',
+    label: 'studioProtect',
+    hint: 'studioProtectHint',
+    action: { kind: 'studio', tool: 'protect' },
+    standsFor: ['protect-pdf'],
+    group: true,
+  },
+  {
+    id: 'unlock',
+    tab: 'secure',
+    icon: 'lock-open',
+    label: 'studioUnlock',
+    hint: 'studioUnlockHint',
+    action: { kind: 'studio', tool: 'unlock' },
+    standsFor: ['unlock-pdf'],
+  },
+  // Any later change breaks its signature: made on a page of its own, as
+  // the last thing done to a file.
   page('digital-sign-pdf', 'secure'),
-  page('pdf-to-pdfa', 'secure', true),
-  page('repair-pdf', 'secure'),
+  {
+    id: 'to-pdfa',
+    tab: 'secure',
+    icon: 'archive',
+    label: 'studioToPdfa',
+    hint: 'studioToPdfaHint',
+    action: { kind: 'studio', tool: 'to-pdfa' },
+    standsFor: ['pdf-to-pdfa'],
+    group: true,
+  },
+  {
+    id: 'repair',
+    tab: 'secure',
+    icon: 'wrench',
+    label: 'studioRepair',
+    hint: 'studioRepairHint',
+    action: { kind: 'studio', tool: 'repair' },
+    standsFor: ['repair-pdf'],
+  },
 ];
 
 /** The command that does a tool page's job in place, if one does. */

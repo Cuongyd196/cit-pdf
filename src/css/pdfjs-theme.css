@@ -122,9 +122,9 @@ dialog {
   color: var(--cit-muted);
 }
 
-/* Read-only viewer: these duplicate app features or lead nowhere here. */
-#editorModeButtons,
-#editorModeSeparator,
+/* Read-only viewer: these duplicate app features or lead nowhere here.
+   The sign page (.cit-signing) is there for its editors. */
+:root:not(.cit-signing) :is(#editorModeButtons, #editorModeSeparator),
 #secondaryOpenFile,
 #viewBookmark,
 #viewBookmarkSeparator,
