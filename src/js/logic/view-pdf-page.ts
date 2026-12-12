@@ -13,7 +13,9 @@ import {
 import {
   VIEWER_SELECT_EVENT,
   VIEWER_TABS_EVENT,
+  VIEWER_TAB_MENU_EVENT,
   type ViewerSelectDetail,
+  type ViewerTabMenuDetail,
   type ViewerTabsDetail,
 } from './view-pdf-events.js';
 import {
@@ -148,6 +150,22 @@ function renderTabs() {
     // Middle click closes, as in a browser.
     item.addEventListener('auxclick', (e) => {
       if (e.button === 1) void requestClose(tab);
+    });
+    item.addEventListener('contextmenu', (e) => {
+      if (!__DESKTOP__) return;
+      e.preventDefault();
+      document.dispatchEvent(
+        new CustomEvent<ViewerTabMenuDetail>(VIEWER_TAB_MENU_EVENT, {
+          detail: {
+            file: tab.file,
+            x: e.clientX,
+            y: e.clientY,
+            hasOthers: tabs.length > 1,
+            mayLeave: async () => !tab.dirty || mayClose(tab.file),
+            close: () => closeTab(tab),
+          },
+        })
+      );
     });
     return item;
   });

@@ -603,6 +603,14 @@ body:has(#desktop-statusbar) .pdf-view-panel {
   @apply mb-1 text-base;
 }
 
+.desktop-tab-menu {
+  @apply fixed z-50 min-w-48 rounded-lg border border-gray-700 bg-gray-800 p-1 shadow-2xl;
+}
+
+.desktop-tab-menu-item {
+  @apply flex w-full items-center gap-2 rounded-md px-3 py-1.5 text-left text-sm text-gray-200 hover:bg-gray-700 focus:bg-gray-700 focus:outline-none disabled:cursor-default disabled:text-gray-500 disabled:hover:bg-transparent;
+}
+
 /* Quick actions for the document on screen, under the tabs. */
 .pdf-view-actions {
   @apply flex items-center gap-0.5 px-2 py-0.5 bg-gray-900 border-b border-gray-700 overflow-x-auto;
@@ -1281,7 +1289,10 @@ body:has(#desktop-sidebar).desktop-awaiting-file #drop-zone > div {
   text-align: center;
 }
 
-body:has(#desktop-sidebar).desktop-awaiting-file #drop-zone > div > :is(i, svg) {
+body:has(#desktop-sidebar).desktop-awaiting-file
+  #drop-zone
+  > div
+  > :is(i, svg) {
   grid-row: auto;
   margin-bottom: 0.5rem;
   font-size: 3rem;
@@ -1291,11 +1302,15 @@ body:has(#desktop-sidebar).desktop-awaiting-file #drop-zone > div > p {
   grid-column: auto;
 }
 
-body:has(#desktop-sidebar).desktop-awaiting-file #drop-zone [data-i18n='upload.clickToSelect'] {
+body:has(#desktop-sidebar).desktop-awaiting-file
+  #drop-zone
+  [data-i18n='upload.clickToSelect'] {
   @apply mb-2 inline-block rounded-lg bg-indigo-600 px-5 py-2.5 text-base font-semibold text-white;
 }
 
-body:has(#desktop-sidebar).desktop-awaiting-file #drop-zone:hover [data-i18n='upload.clickToSelect'] {
+body:has(#desktop-sidebar).desktop-awaiting-file
+  #drop-zone:hover
+  [data-i18n='upload.clickToSelect'] {
   @apply bg-indigo-500;
 }
 
@@ -2238,7 +2253,9 @@ input[type='number']::-webkit-outer-spin-button {
 
 /* In the waiting card it replaces the tool's own bar, which stays at 0%
    while the engine downloads. */
-#loader-modal > div:has(#bento-desktop-module-progress) .loader-progress-container {
+#loader-modal
+  > div:has(#bento-desktop-module-progress)
+  .loader-progress-container {
   display: none;
 }
 

@@ -150,6 +150,10 @@ const STRINGS = {
     source: 'Nguồn',
     allInstalled: 'Tất cả bộ xử lý đã sẵn sàng dùng offline.',
     backToDocument: 'Quay lại tệp đang xem',
+    tabNewWindow: 'Mở trong cửa sổ mới',
+    tabClose: 'Đóng tệp',
+    tabNotOnDisk:
+      'Tệp này chưa lưu trên máy nên không mở được ở cửa sổ khác. Hãy lưu tệp trước.',
     workspaceBack: 'Quay lại',
     workspaceChangeFile: 'Đổi tệp',
     workspaceCloseFile: 'Đóng tệp',
@@ -540,6 +544,10 @@ const STRINGS = {
     source: 'Source',
     allInstalled: 'All engines are ready for offline use.',
     backToDocument: 'Back to the document',
+    tabNewWindow: 'Open in new window',
+    tabClose: 'Close file',
+    tabNotOnDisk:
+      'This file is not saved on this computer, so it cannot open in another window. Save it first.',
     workspaceBack: 'Back',
     workspaceChangeFile: 'Change file',
     workspaceCloseFile: 'Close file',
