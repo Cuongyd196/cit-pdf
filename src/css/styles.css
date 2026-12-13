@@ -571,11 +571,14 @@ body:has(#desktop-statusbar) .pdf-view-panel {
 }
 
 /* One tab per open document, above the viewer frames. */
+.pdf-document-row {
+  @apply flex flex-none items-stretch border-b border-gray-700 bg-gray-900;
+}
+
 .pdf-view-tabs {
-  @apply flex items-end gap-1 px-2 pt-1.5 bg-gray-800 border-b border-gray-700 overflow-x-auto;
-  flex: none;
+  @apply flex min-w-0 flex-1 items-end gap-1 overflow-x-auto px-2 pt-1.5;
   overflow-y: hidden;
-  scrollbar-width: none;
+  scrollbar-width: thin;
 }
 
 /* The name takes the room, so the close button sits at the tab's edge. */
@@ -584,13 +587,18 @@ body:has(#desktop-statusbar) .pdf-view-panel {
 }
 
 .pdf-view-tab {
-  @apply flex items-center gap-1.5 min-w-0 pl-3 pr-1.5 py-1.5 rounded-t-md border border-b-0 border-transparent text-sm text-gray-400 cursor-pointer select-none transition-colors hover:bg-gray-700 hover:text-white;
+  @apply flex items-center gap-2 min-w-28 pl-3 pr-1.5 py-1.5 rounded-t-md border border-b-0 border-transparent text-sm text-gray-400 cursor-pointer select-none transition-colors hover:bg-gray-700 hover:text-white;
   flex: 0 1 14rem;
   margin-bottom: -1px;
 }
 
 .pdf-view-tab.active {
-  @apply bg-gray-900 border-gray-700 text-white;
+  @apply bg-gray-800 border-gray-700 font-medium text-white;
+  box-shadow: inset 0 2px var(--color-indigo-400);
+}
+
+.pdf-view-tab > .ph-file-pdf {
+  @apply flex-none text-lg text-indigo-400;
 }
 
 .pdf-view-tab-close,
@@ -636,10 +644,6 @@ body:has(#desktop-statusbar) .pdf-view-panel {
 
 .pdf-view-action-icon > i {
   @apply text-lg text-gray-400;
-}
-
-.pdf-view-actions-divider {
-  @apply mx-1 h-5 w-px flex-shrink-0 bg-gray-700;
 }
 
 /* A tight window keeps the icons and drops the labels. */
@@ -3261,7 +3265,7 @@ html[data-theme='light'] body:has(#desktop-sidebar) ::placeholder {
    of the quick-action row once the document has changes. */
 
 .studio-cluster {
-  @apply ml-auto flex flex-shrink-0 items-center gap-0.5 pl-2;
+  @apply flex h-full items-center gap-0.5 px-2;
 }
 
 .studio-cluster.hidden,
@@ -3458,11 +3462,16 @@ html[data-theme='light'] body:has(#desktop-sidebar) ::placeholder {
   }
 }
 
-/* Save must stay in sight: the cluster sticks to the row's right edge while
-   the quick actions scroll under it. */
-.studio-cluster {
-  @apply sticky right-0 bg-gray-900;
-  box-shadow: -12px 0 12px -6px var(--color-gray-900);
+@media (max-width: 760px) {
+  .pdf-document-row:has(.studio-cluster:not(.hidden)) {
+    flex-wrap: wrap;
+  }
+  .pdf-document-row:has(.studio-cluster:not(.hidden)) .pdf-view-tabs {
+    flex-basis: 100%;
+  }
+  #viewer-file-actions {
+    @apply ml-auto max-w-full overflow-x-auto;
+  }
 }
 
 /* Studio: the full editor (EmbedPDF) open over the document. */
@@ -3576,17 +3585,17 @@ html.cit-embedded-editor #canvas-container-sign {
 /* Ribbon (studio/ribbon.ts): tabs over the document, Studio's Undo/Redo/
    Save at the end of their row, the chosen tab's toolbar under it. */
 .pdf-view-actions.ribbon {
-  @apply flex-col items-stretch gap-0 p-0;
+  @apply flex-col items-stretch gap-0 bg-gray-800 p-0;
   overflow: visible;
 }
 
 .ribbon-top {
-  @apply flex min-w-0 items-center gap-0.5 px-2;
+  @apply flex min-w-0 items-center justify-between gap-2 px-2;
 }
 
 .ribbon-tabs {
   @apply flex min-w-0 items-stretch overflow-x-auto;
-  scrollbar-width: none;
+  scrollbar-width: thin;
 }
 
 .ribbon-tab {
@@ -3594,24 +3603,61 @@ html.cit-embedded-editor #canvas-container-sign {
 }
 
 .ribbon-tab.active {
-  @apply border-indigo-400 font-semibold text-white;
+  @apply border-indigo-400 font-semibold text-indigo-400;
 }
 
 .ribbon-tab > i {
   @apply text-base;
 }
 
-/* Wraps to a second line in a narrow window rather than scrolling. */
+.ribbon-edit-shortcut {
+  @apply my-1 flex flex-none items-center gap-2 rounded-md border border-indigo-400/40 bg-indigo-400/10 px-3 py-1 text-sm font-semibold text-indigo-400 hover:bg-indigo-400/20;
+}
+
+.ribbon-edit-shortcut[hidden] {
+  display: none;
+}
+
 .ribbon-bar {
-  @apply flex min-h-10 flex-wrap items-center gap-0.5 border-t border-gray-700 bg-gray-800 px-2 py-1;
+  @apply flex items-stretch overflow-x-auto border-t border-gray-700 px-1 py-1.5;
+  scrollbar-width: thin;
 }
 
 .ribbon-bar.hidden {
   display: none;
 }
 
-.ribbon-spacer {
-  @apply ml-auto;
+.ribbon-group {
+  @apply flex flex-none flex-col justify-between gap-1 px-2;
+}
+
+.ribbon-group + .ribbon-group {
+  @apply border-l border-gray-700;
+}
+
+.ribbon-group-commands {
+  @apply flex items-stretch gap-0.5;
+}
+
+.ribbon-group-caption {
+  @apply text-center text-[11px] font-medium text-gray-400;
+}
+
+.ribbon-bar .ribbon-command {
+  @apply relative min-w-16 flex-col justify-start gap-1 rounded-md px-2 py-1 text-xs font-medium;
+}
+
+.ribbon-command > i:first-child {
+  @apply text-[22px] leading-none;
+}
+
+.ribbon-command > .ribbon-external {
+  @apply absolute top-0.5 right-0.5;
+}
+
+.ribbon :is(button, a):focus-visible {
+  outline: 2px solid var(--color-indigo-400);
+  outline-offset: -2px;
 }
 
 .ribbon-command:disabled {
@@ -3631,6 +3677,30 @@ html.cit-embedded-editor #canvas-container-sign {
 @media (max-width: 1150px) {
   .ribbon-bar .pdf-view-action > span {
     display: inline;
+  }
+}
+
+/* A narrow window has no room for the tall buttons: the icon goes beside the
+   label and the buttons wrap, so none is out of sight. */
+@media (max-width: 920px) {
+  .ribbon-bar {
+    @apply flex-wrap gap-y-0.5 py-1;
+  }
+  .ribbon-group,
+  .ribbon-group-commands {
+    display: contents;
+  }
+  .ribbon-group-caption {
+    display: none;
+  }
+  .ribbon-bar .ribbon-command {
+    @apply min-w-0 flex-row items-center gap-1.5 px-2;
+  }
+  .ribbon-command > i:first-child {
+    @apply text-base;
+  }
+  .ribbon-command > .ribbon-external {
+    @apply static;
   }
 }
 

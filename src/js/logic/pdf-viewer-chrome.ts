@@ -22,6 +22,7 @@ interface ViewerEventBus {
 }
 
 interface ViewerApp {
+  pagesCount?: number;
   initializedPromise?: Promise<void>;
   eventBus?: ViewerEventBus;
   pdfViewer?: { currentScaleValue: string };
@@ -174,37 +175,43 @@ function keepPageFitted(doc: Document, app: ViewerApp): void {
 
 // SidebarView in PDF.js.
 const SIDEBAR_NONE = 0;
+const SIDEBAR_THUMBNAILS = 1;
 const SIDEBAR_OUTLINE = 2;
 const OUTLINE_KEY = 'cit:viewer-outline';
 // Below this the outline would take too much of the page's room.
 const OUTLINE_MIN_WIDTH = 900;
 
 /**
- * A document with a table of contents opens with it showing, which is how
- * long documents are read. PDF.js decides the panel per file from the last
- * visit; this only steps in when it left the panel closed. Closing the panel
- * by hand turns the habit off, opening it turns it back on.
+ * Prefer the outline on a wide screen. In the desktop reader, documents
+ * with several pages can use thumbnails when there is no outline.
+ * Keep PDF.js's restored panel and remember the user's close preference.
  */
-function showOutlineByDefault(doc: Document, app: ViewerApp): void {
+function initNavigationPane(
+  doc: Document,
+  app: ViewerApp,
+  inApp: boolean
+): void {
   const sidebar = app.pdfSidebar;
   const bus = app.eventBus;
   if (!sidebar || !bus) return;
 
-  let hasOutline = false;
+  let preferredView: number | undefined;
   let viewRestored = false;
   let decided = false;
   const decide = () => {
-    if (decided || !hasOutline || !viewRestored) return;
+    if (decided || preferredView === undefined || !viewRestored) return;
+    decided = true;
     const wanted = getStoredItem(OUTLINE_KEY) !== 'off';
     const roomy = doc.documentElement.clientWidth >= OUTLINE_MIN_WIDTH;
     if (wanted && roomy && !sidebar.isOpen) {
-      sidebar.switchView(SIDEBAR_OUTLINE, true);
+      sidebar.switchView(preferredView, true);
     }
-    decided = true;
   };
 
   bus.on('outlineloaded', (event) => {
-    hasOutline = (event.outlineCount ?? 0) > 0;
+    if ((event.outlineCount ?? 0) > 0) preferredView = SIDEBAR_OUTLINE;
+    else if (inApp && (app.pagesCount ?? 0) > 1)
+      preferredView = SIDEBAR_THUMBNAILS;
     decide();
   });
   // PDF.js announces the panel once it has restored the last visit; every
@@ -215,7 +222,6 @@ function showOutlineByDefault(doc: Document, app: ViewerApp): void {
       decide();
       return;
     }
-    if (!hasOutline) return;
     if (event.view === SIDEBAR_NONE) setStoredItem(OUTLINE_KEY, 'off');
     else removeStoredItem(OUTLINE_KEY);
   });
@@ -240,7 +246,7 @@ export async function applyViewerChrome(
 
   if (app) {
     keepPageFitted(doc, app);
-    showOutlineByDefault(doc, app);
+    initNavigationPane(doc, app, !!options.inApp);
   }
 
   const left = doc.getElementById('toolbarViewerLeft');

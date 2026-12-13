@@ -2367,6 +2367,51 @@
 html.cit-embedded-editor body {
   padding: 0 !important;
 }
+
+/* Share the desktop palette across the reader, editing tools and inspector. */
+body:has(#desktop-sidebar) #text-editor-app {
+  --ecbg: var(--color-gray-900);
+  --ecpanel: var(--color-gray-800);
+  --ecpanel2: var(--color-gray-900);
+  --ecline: var(--color-gray-600);
+  --ectext: var(--color-gray-100);
+  --ecmuted: var(--color-gray-400);
+  --ecaccent: var(--color-indigo-600);
+  --ecstage: #191d22;
+  font-family: var(--font-sans);
+}
+
+body:has(#desktop-sidebar) #text-editor-app #main {
+  background: var(--ecstage);
+}
+
+html[data-theme='light'] body:has(#desktop-sidebar) #text-editor-app {
+  --ecstage: #dce1e6;
+}
+
+body:has(#desktop-sidebar)
+  #text-editor-app
+  :is(#contextbar, .ecmenu, #zoomHud, #vbRestore) {
+  background: var(--ecpanel);
+}
+
+body:has(#desktop-sidebar)
+  #text-editor-app
+  :is(.btn:hover, .stepbtn:hover, .toolright button[data-tool]:hover) {
+  background: var(--color-gray-700);
+}
+
+body:has(#desktop-sidebar)
+  #text-editor-app
+  :is(
+    .segmented button.on,
+    .toggles button.on,
+    .btn.on,
+    .toolright button[data-tool].on
+  ) {
+  background: var(--ecaccent);
+  color: #fff;
+}
 html.cit-embedded-editor
   :is(#desktop-sidebar, #desktop-statusbar, #uploader, #tool-landing) {
   display: none !important;

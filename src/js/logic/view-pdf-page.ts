@@ -145,7 +145,10 @@ function renderTabs() {
       void requestClose(tab);
     });
 
-    item.append(name, close);
+    const fileIcon = document.createElement('i');
+    fileIcon.className = 'ph ph-file-pdf';
+    fileIcon.setAttribute('aria-hidden', 'true');
+    item.append(fileIcon, name, close);
     item.addEventListener('click', () => selectTab(tab));
     // Middle click closes, as in a browser.
     item.addEventListener('auxclick', (e) => {
@@ -381,7 +384,7 @@ provideViewerDocuments({
 let toolbarShown = true;
 
 function applyToolbarShown(iframe: HTMLIFrameElement) {
-  iframe.contentDocument?.documentElement.classList.toggle(
+  iframe.contentDocument?.documentElement?.classList.toggle(
     'cit-no-toolbar',
     !toolbarShown
   );

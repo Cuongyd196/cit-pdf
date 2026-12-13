@@ -152,7 +152,10 @@
     <div id="viewer-panel" class="pdf-view-panel hidden">
       <!-- One tab per open document; each has its own viewer frame, whose
            toolbar lives inside it (pdf-viewer-chrome.ts). -->
-      <div id="viewer-tabs" class="pdf-view-tabs" role="tablist"></div>
+      <div class="pdf-document-row">
+        <div id="viewer-tabs" class="pdf-view-tabs" role="tablist"></div>
+        <div id="viewer-file-actions"></div>
+      </div>
       <!-- Desktop: quick actions for the document on screen (shell.ts). -->
       <div id="viewer-actions" class="pdf-view-actions hidden"></div>
       <div class="flex flex-1 min-h-0">

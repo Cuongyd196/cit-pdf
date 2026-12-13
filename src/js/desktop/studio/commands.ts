@@ -47,10 +47,8 @@ export interface RibbonCommand {
    * its options; page-grid commands wait for pages to be selected).
    */
   standsFor?: string[];
-  /** Starts a new group on the toolbar (a divider before it). */
-  group?: true;
-  /** Pushed to the far end of the toolbar. */
-  end?: true;
+  /** Caption shared by commands in the same group. */
+  group: DesktopStringKey;
 }
 
 export const RIBBON_TABS: Array<{ id: RibbonTab; label: DesktopStringKey }> = [
@@ -61,7 +59,11 @@ export const RIBBON_TABS: Array<{ id: RibbonTab; label: DesktopStringKey }> = [
   { id: 'secure', label: 'ribbonSecure' },
 ];
 
-const page = (slug: string, tab: RibbonTab, group?: true): RibbonCommand => ({
+const page = (
+  slug: string,
+  tab: RibbonTab,
+  group: DesktopStringKey
+): RibbonCommand => ({
   id: `page:${slug}`,
   tab,
   action: { kind: 'page', slug },
@@ -72,6 +74,7 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
   // Trang: the page grid
   {
     id: 'rotate-left',
+    group: 'ribbonArrange',
     tab: 'pages',
     icon: 'arrow-counter-clockwise',
     label: 'gridRotateLeft',
@@ -80,6 +83,7 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
   },
   {
     id: 'rotate-right',
+    group: 'ribbonArrange',
     tab: 'pages',
     icon: 'arrow-clockwise',
     label: 'gridRotateRight',
@@ -87,6 +91,7 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
   },
   {
     id: 'delete',
+    group: 'ribbonArrange',
     tab: 'pages',
     icon: 'trash',
     label: 'gridDelete',
@@ -95,25 +100,26 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
   },
   {
     id: 'extract',
+    group: 'ribbonInsertExtract',
     tab: 'pages',
     icon: 'export',
     label: 'gridExtract',
     hint: 'gridExtractHint',
     action: { kind: 'grid', op: 'extract' },
     standsFor: ['extract-pages'],
-    group: true,
   },
   {
     id: 'insert',
+    group: 'ribbonInsertExtract',
     tab: 'pages',
     icon: 'file-plus',
     label: 'gridInsert',
     hint: 'studioInsertHint',
     action: { kind: 'grid', op: 'insert' },
-    group: true,
   },
   {
     id: 'blank',
+    group: 'ribbonInsertExtract',
     tab: 'pages',
     icon: 'file',
     label: 'gridBlank',
@@ -121,26 +127,39 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
     action: { kind: 'grid', op: 'blank' },
     standsFor: ['add-blank-page'],
   },
-  page('split-pdf', 'pages', true),
-  page('merge-pdf', 'pages'),
+  page('split-pdf', 'pages', 'ribbonFiles'),
+  page('merge-pdf', 'pages', 'ribbonFiles'),
   {
     id: 'select-all',
+    icon: 'selection-all',
+    group: 'ribbonSelection',
     tab: 'pages',
     label: 'gridSelectAll',
     action: { kind: 'grid', op: 'select-all' },
-    end: true,
   },
   {
     id: 'clear',
+    icon: 'selection-slash',
+    group: 'ribbonSelection',
     tab: 'pages',
     label: 'gridClear',
     action: { kind: 'grid', op: 'clear' },
-    end: true,
   },
 
   // Sửa
   {
+    id: 'edit-text',
+    group: 'ribbonContent',
+    tab: 'edit',
+    icon: 'text-aa',
+    label: 'studioEditText',
+    hint: 'studioEditTextHint',
+    action: { kind: 'studio', tool: 'edit-text' },
+    standsFor: ['edit-pdf-text'],
+  },
+  {
     id: 'edit',
+    group: 'ribbonContent',
     tab: 'edit',
     icon: 'pencil-simple-line',
     label: 'studioEdit',
@@ -149,45 +168,8 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
     standsFor: ['edit-pdf'],
   },
   {
-    id: 'watermark',
-    tab: 'edit',
-    icon: 'drop-half',
-    label: 'studioWatermark',
-    hint: 'studioWatermarkHint',
-    action: { kind: 'studio', tool: 'watermark' },
-    standsFor: ['add-watermark'],
-    group: true,
-  },
-  {
-    id: 'page-numbers',
-    tab: 'edit',
-    icon: 'list-numbers',
-    label: 'studioPageNumbers',
-    hint: 'studioPageNumbersHint',
-    action: { kind: 'studio', tool: 'page-numbers' },
-    standsFor: ['page-numbers'],
-  },
-  {
-    id: 'flatten',
-    tab: 'edit',
-    icon: 'stack-simple',
-    label: 'studioFlatten',
-    hint: 'studioFlattenHint',
-    action: { kind: 'studio', tool: 'flatten' },
-    standsFor: ['flatten-pdf'],
-  },
-  {
-    id: 'edit-text',
-    tab: 'edit',
-    icon: 'text-aa',
-    label: 'studioEditText',
-    hint: 'studioEditTextHint',
-    action: { kind: 'studio', tool: 'edit-text' },
-    standsFor: ['edit-pdf-text'],
-    group: true,
-  },
-  {
     id: 'sign',
+    group: 'ribbonContent',
     tab: 'edit',
     icon: 'pen-nib',
     label: 'studioSign',
@@ -196,7 +178,28 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
     standsFor: ['sign-pdf'],
   },
   {
+    id: 'watermark',
+    group: 'ribbonPageMarks',
+    tab: 'edit',
+    icon: 'drop-half',
+    label: 'studioWatermark',
+    hint: 'studioWatermarkHint',
+    action: { kind: 'studio', tool: 'watermark' },
+    standsFor: ['add-watermark'],
+  },
+  {
+    id: 'page-numbers',
+    group: 'ribbonPageMarks',
+    tab: 'edit',
+    icon: 'list-numbers',
+    label: 'studioPageNumbers',
+    hint: 'studioPageNumbersHint',
+    action: { kind: 'studio', tool: 'page-numbers' },
+    standsFor: ['page-numbers'],
+  },
+  {
     id: 'header-footer',
+    group: 'ribbonPageMarks',
     tab: 'edit',
     icon: 'paragraph',
     label: 'studioHeaderFooter',
@@ -204,10 +207,21 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
     action: { kind: 'studio', tool: 'header-footer' },
     standsFor: ['header-footer'],
   },
+  {
+    id: 'flatten',
+    group: 'ribbonPageMarks',
+    tab: 'edit',
+    icon: 'stack-simple',
+    label: 'studioFlatten',
+    hint: 'studioFlattenHint',
+    action: { kind: 'studio', tool: 'flatten' },
+    standsFor: ['flatten-pdf'],
+  },
 
   // Chuyển đổi
   {
     id: 'to-word',
+    group: 'ribbonExport',
     tab: 'convert',
     icon: 'microsoft-word-logo',
     label: 'studioToWord',
@@ -217,6 +231,7 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
   },
   {
     id: 'to-text',
+    group: 'ribbonExport',
     tab: 'convert',
     icon: 'text-t',
     label: 'studioToText',
@@ -226,16 +241,17 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
   },
   {
     id: 'to-excel',
+    group: 'ribbonExport',
     tab: 'convert',
     icon: 'microsoft-excel-logo',
     label: 'studioToExcel',
     hint: 'studioToExcelHint',
     action: { kind: 'studio', tool: 'to-excel' },
     standsFor: ['pdf-to-excel'],
-    group: true,
   },
   {
     id: 'to-jpg',
+    group: 'ribbonExport',
     tab: 'convert',
     icon: 'file-image',
     label: 'studioToJpg',
@@ -245,18 +261,19 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
   },
   {
     id: 'ocr',
+    group: 'ribbonRecognize',
     tab: 'convert',
     icon: 'scan',
     label: 'studioOcr',
     hint: 'studioOcrHint',
     action: { kind: 'studio', tool: 'ocr' },
     standsFor: ['ocr-pdf'],
-    group: true,
   },
 
   // Tối ưu & bảo mật
   {
     id: 'compress',
+    group: 'groupOptimize',
     tab: 'secure',
     icon: 'arrows-in',
     label: 'studioCompress',
@@ -266,16 +283,17 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
   },
   {
     id: 'protect',
+    group: 'groupSecure',
     tab: 'secure',
     icon: 'lock',
     label: 'studioProtect',
     hint: 'studioProtectHint',
     action: { kind: 'studio', tool: 'protect' },
     standsFor: ['protect-pdf'],
-    group: true,
   },
   {
     id: 'unlock',
+    group: 'groupSecure',
     tab: 'secure',
     icon: 'lock-open',
     label: 'studioUnlock',
@@ -285,19 +303,20 @@ export const RIBBON_COMMANDS: RibbonCommand[] = [
   },
   // Any later change breaks its signature: made on a page of its own, as
   // the last thing done to a file.
-  page('digital-sign-pdf', 'secure'),
+  page('digital-sign-pdf', 'secure', 'groupSecure'),
   {
     id: 'to-pdfa',
+    group: 'groupOptimize',
     tab: 'secure',
     icon: 'archive',
     label: 'studioToPdfa',
     hint: 'studioToPdfaHint',
     action: { kind: 'studio', tool: 'to-pdfa' },
     standsFor: ['pdf-to-pdfa'],
-    group: true,
   },
   {
     id: 'repair',
+    group: 'groupOptimize',
     tab: 'secure',
     icon: 'wrench',
     label: 'studioRepair',
