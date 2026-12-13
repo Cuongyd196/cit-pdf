@@ -30,7 +30,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            os: macos-14
+            os: macos-15
             # Two DMGs (Intel and Apple silicon) instead of the config's
             # universal one too: each is half the download.
             targets: --mac dmg --x64 --arm64
