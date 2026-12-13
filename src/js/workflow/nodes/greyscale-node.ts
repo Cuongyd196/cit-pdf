@@ -54,12 +54,14 @@ export class GreyscaleNode extends BaseWorkflowNode {
             throw new Error(wfError('failedToRenderPageToImage', { page: i }));
           const jpegBytes = await jpegBlob.arrayBuffer();
           const jpegImage = await newPdfDoc.embedJpg(jpegBytes);
-          const newPage = newPdfDoc.addPage([viewport.width, viewport.height]);
+          // In points, so the page keeps its paper size.
+          const { width, height } = page.getViewport({ scale: 1 });
+          const newPage = newPdfDoc.addPage([width, height]);
           newPage.drawImage(jpegImage, {
             x: 0,
             y: 0,
-            width: viewport.width,
-            height: viewport.height,
+            width,
+            height,
           });
         }
 
