@@ -708,7 +708,7 @@
     "qualityHint": "Chữ nhỏ hoặc bản quét mờ: chọn Nét nhất (chậm hơn).",
     "advancedTitle": "Tùy chọn nâng cao",
     "binarizeShort": "Tăng tương phản",
-    "binarizeHint": "Hợp với bản quét nền trắng, chữ đen.",
+    "binarizeHint": "Làm đều nền xám hoặc loang lổ. App tự làm khi trang cần.",
     "embedFontsShort": "Nhúng đủ phông chữ",
     "embedFontsHint": "Tệp lớn hơn, hiển thị giống nhau trên mọi máy.",
     "whitelistShort": "Chỉ nhận dạng",

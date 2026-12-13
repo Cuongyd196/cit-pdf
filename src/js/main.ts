@@ -297,7 +297,10 @@ const init = async () => {
     'Rasterize PDF': 'tools:rasterizePdf',
   };
 
-  if (__DESKTOP__) {
+  // A tool page opened inside the viewer (the text editor) has the
+  // viewer's chrome around it already.
+  const { isEmbeddedEditor } = await import('./logic/embedded-editor.js');
+  if (__DESKTOP__ && !isEmbeddedEditor()) {
     // The menu bar and native dialogs live in the main process.
     window.bentoDesktop?.setLanguage?.(document.documentElement.lang);
     const { initDesktopShell } = await import('./desktop/shell.js');

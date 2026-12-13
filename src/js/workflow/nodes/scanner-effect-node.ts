@@ -128,7 +128,16 @@ export class ScannerEffectNode extends BaseWorkflowNode {
           );
 
           const outputCanvas = document.createElement('canvas');
-          applyScannerEffect(baselineCopy, outputCanvas, settings, 0, dpiScale);
+          const pageRotation =
+            settings.rotate +
+            (Math.random() - 0.5) * 2 * settings.rotateVariance;
+          applyScannerEffect(
+            baselineCopy,
+            outputCanvas,
+            settings,
+            pageRotation,
+            dpiScale
+          );
 
           const jpegBlob = await new Promise<Blob | null>((resolve) =>
             outputCanvas.toBlob(resolve, 'image/jpeg', 0.85)
@@ -139,15 +148,15 @@ export class ScannerEffectNode extends BaseWorkflowNode {
 
           const jpegBytes = await jpegBlob.arrayBuffer();
           const jpegImage = await newPdfDoc.embedJpg(jpegBytes);
-          const newPage = newPdfDoc.addPage([
-            outputCanvas.width,
-            outputCanvas.height,
-          ]);
+          // Back to points, so the page keeps its paper size.
+          const width = outputCanvas.width / dpiScale;
+          const height = outputCanvas.height / dpiScale;
+          const newPage = newPdfDoc.addPage([width, height]);
           newPage.drawImage(jpegImage, {
             x: 0,
             y: 0,
-            width: outputCanvas.width,
-            height: outputCanvas.height,
+            width,
+            height,
           });
         }
 

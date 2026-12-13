@@ -9567,6 +9567,12 @@ async function saveFile() {
   } catch (e) {
     console.warn('tag surgery skipped:', e);
   }
+  if (saveHandler) {
+    // Embedded in the viewer: the bytes go back to it instead of a download.
+    state.dirty = false;
+    saveHandler(bytes, state.fileName);
+    return;
+  }
   const blob = new Blob([bytes], { type: 'application/pdf' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -9583,6 +9589,24 @@ let onSaved = null;
 
 function setOnSaved(fn) {
   onSaved = typeof fn === 'function' ? fn : null;
+}
+
+let saveHandler = null;
+
+/** Takes the saved bytes instead of downloading them (embedded editor). */
+function setSaveHandler(fn) {
+  saveHandler = typeof fn === 'function' ? fn : null;
+}
+
+/** Whether anything was changed since the file was opened or saved. */
+function isDirty() {
+  endEdit(true);
+  return Boolean(state.dirty);
+}
+
+/** Shows this page (0-based) once a file is open. */
+function showPage(i) {
+  if (P().doc && i !== P().pageIndex) goToPage(i);
 }
 
 function wireUI() {
@@ -10473,6 +10497,9 @@ export {
   getZoom,
   getDocDescription,
   setOnSaved,
+  setSaveHandler,
+  isDirty,
+  showPage,
   endEdit,
   saveFile,
 };

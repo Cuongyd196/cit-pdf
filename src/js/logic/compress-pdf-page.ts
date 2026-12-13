@@ -32,6 +32,8 @@ interface CompressRequest {
 interface CompressOutcome extends CompressToTargetResult {
   /** How it was compressed, for the message. */
   label: string;
+  /** Compressing did not make it smaller: `blob` is the file as it was. */
+  keptOriginal?: boolean;
 }
 
 const STATUS_TEXT: Record<Exclude<CompressStatus, 'images'>, string> = {
@@ -69,6 +71,10 @@ async function compressFile(
       ),
   });
   if (!outcome) return null;
+  // A larger "compressed" file helps no one. Grayscale was asked for, though.
+  const keptOriginal =
+    outcome.blob.size >= file.size &&
+    !request.customSettings?.convertToGrayscale;
   const label =
     outcome.method === 'condense'
       ? 'Condense'
@@ -77,7 +83,16 @@ async function compressFile(
         : photon
           ? 'Photon'
           : 'Photon (pages turned into images to fit the size limit)';
-  return { ...outcome, label };
+  if (!keptOriginal) return { ...outcome, label };
+  return {
+    ...outcome,
+    label,
+    keptOriginal,
+    blob: file,
+    rasterized: false,
+    reachedTarget:
+      request.targetBytes === null || file.size <= request.targetBytes,
+  };
 }
 
 /** "Bao cao.pdf" → "Bao cao". */
@@ -444,6 +459,15 @@ document.addEventListener('DOMContentLoaded', () => {
           await offerOverLimit(originalFile, outcome, targetBytes);
           return;
         }
+        if (outcome.keptOriginal) {
+          // The file and settings stay, to try another level.
+          showAlert(
+            'Original Kept',
+            `This file (${originalSize}) could not be made any smaller, so nothing was saved. Drawings and black-and-white scans are often as small as they get.`,
+            'warning'
+          );
+          return;
+        }
         downloadFile(outcome.blob, originalFile.name);
 
         if (savings > 0) {
@@ -467,6 +491,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let totalOriginalSize = 0;
         let totalCompressedSize = 0;
         let overLimit = 0;
+        let kept = 0;
 
         for (let i = 0; i < state.files.length; i++) {
           const file = state.files[i];
@@ -487,9 +512,20 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
           }
           if (!outcome.reachedTarget) overLimit++;
+          if (outcome.keptOriginal) kept++;
 
           totalCompressedSize += outcome.blob.size;
           zip.file(file.name, await outcome.blob.arrayBuffer());
+        }
+
+        if (kept === state.files.length && overLimit === 0) {
+          hideLoader();
+          showAlert(
+            'Original Kept',
+            'None of these files could be made any smaller, so nothing was saved. Drawings and black-and-white scans are often as small as they get.',
+            'warning'
+          );
+          return;
         }
 
         const zipBlob = await zip.generateAsync({ type: 'blob' });
@@ -513,7 +549,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (totalSavings > 0) {
           showAlert(
             'Compression Complete',
-            `Compressed ${state.files.length} PDF(s). Total size reduced from ${formatBytes(totalOriginalSize)} to ${formatBytes(totalCompressedSize)} (Saved ${totalSavingsPercent}%).`,
+            `Compressed ${state.files.length} PDF(s). Total size reduced from ${formatBytes(totalOriginalSize)} to ${formatBytes(totalCompressedSize)} (Saved ${totalSavingsPercent}%).${kept > 0 ? ` Files kept as they were: ${kept}.` : ''}`,
             'success',
             () => resetState()
           );

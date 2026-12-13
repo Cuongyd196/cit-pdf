@@ -6,12 +6,13 @@ import {
   formatBytes,
   parsePageRanges,
 } from '../utils/helpers.js';
-import { rgb, StandardFonts } from 'pdf-lib';
+import { addHeaderFooter as writeHeaderFooter } from '../utils/header-footer.js';
 import { loadPdfWithPasswordPrompt } from '../utils/password-prompt.js';
 import { HeaderFooterState } from '@/types';
 import { loadPdfDocument } from '../utils/load-pdf-document.js';
 
 const pageState: HeaderFooterState = { file: null, pdfDoc: null };
+let sourceBytes: ArrayBuffer | null = null;
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', initializePage);
@@ -71,6 +72,7 @@ async function handleFiles(files: FileList) {
 
     pageState.pdfDoc = await loadPdfDocument(result.bytes);
     pageState.file = result.file;
+    sourceBytes = result.bytes;
     result.pdf.destroy();
 
     updateFileDisplay();
@@ -112,6 +114,7 @@ function updateFileDisplay() {
 }
 
 function resetState() {
+  sourceBytes = null;
   pageState.file = null;
   pageState.pdfDoc = null;
   const fileDisplayArea = document.getElementById('file-display-area');
@@ -122,18 +125,13 @@ function resetState() {
 }
 
 async function addHeaderFooter() {
-  if (!pageState.pdfDoc) {
+  if (!pageState.pdfDoc || !sourceBytes) {
     showAlert('Error', 'Please upload a PDF file first.');
     return;
   }
   showLoader('Adding header & footer...');
   try {
-    const helveticaFont = await pageState.pdfDoc.embedFont(
-      StandardFonts.Helvetica
-    );
-    const allPages = pageState.pdfDoc.getPages();
-    const totalPages = allPages.length;
-    const margin = 40;
+    const totalPages = pageState.pdfDoc.getPageCount();
     const fontSize =
       parseInt(
         (document.getElementById('font-size') as HTMLInputElement)?.value ||
@@ -168,78 +166,12 @@ async function addHeaderFooter() {
     const indicesToProcess = parsePageRanges(pageRangeInput, totalPages);
     if (indicesToProcess.length === 0)
       throw new Error('Invalid page range specified.');
-    const drawOptions = {
-      font: helveticaFont,
-      size: fontSize,
-      color: rgb(fontColor.r, fontColor.g, fontColor.b),
-    };
-
-    for (const pageIndex of indicesToProcess) {
-      const page = allPages[pageIndex];
-      const { width, height } = page.getSize();
-      const pageNumber = pageIndex + 1;
-      const processText = (text: string) =>
-        text
-          .replace(/{page}/g, String(pageNumber))
-          .replace(/{total}/g, String(totalPages));
-      const processed = {
-        headerLeft: processText(texts.headerLeft),
-        headerCenter: processText(texts.headerCenter),
-        headerRight: processText(texts.headerRight),
-        footerLeft: processText(texts.footerLeft),
-        footerCenter: processText(texts.footerCenter),
-        footerRight: processText(texts.footerRight),
-      };
-      if (processed.headerLeft)
-        page.drawText(processed.headerLeft, {
-          ...drawOptions,
-          x: margin,
-          y: height - margin,
-        });
-      if (processed.headerCenter)
-        page.drawText(processed.headerCenter, {
-          ...drawOptions,
-          x:
-            width / 2 -
-            helveticaFont.widthOfTextAtSize(processed.headerCenter, fontSize) /
-              2,
-          y: height - margin,
-        });
-      if (processed.headerRight)
-        page.drawText(processed.headerRight, {
-          ...drawOptions,
-          x:
-            width -
-            margin -
-            helveticaFont.widthOfTextAtSize(processed.headerRight, fontSize),
-          y: height - margin,
-        });
-      if (processed.footerLeft)
-        page.drawText(processed.footerLeft, {
-          ...drawOptions,
-          x: margin,
-          y: margin,
-        });
-      if (processed.footerCenter)
-        page.drawText(processed.footerCenter, {
-          ...drawOptions,
-          x:
-            width / 2 -
-            helveticaFont.widthOfTextAtSize(processed.footerCenter, fontSize) /
-              2,
-          y: margin,
-        });
-      if (processed.footerRight)
-        page.drawText(processed.footerRight, {
-          ...drawOptions,
-          x:
-            width -
-            margin -
-            helveticaFont.widthOfTextAtSize(processed.footerRight, fontSize),
-          y: margin,
-        });
-    }
-    const newPdfBytes = await pageState.pdfDoc.save();
+    const newPdfBytes = await writeHeaderFooter(sourceBytes, {
+      texts,
+      fontSize,
+      color: fontColor,
+      pageIndices: indicesToProcess,
+    });
     downloadFile(
       new Blob([new Uint8Array(newPdfBytes)], { type: 'application/pdf' }),
       pageState.file?.name || 'document.pdf'

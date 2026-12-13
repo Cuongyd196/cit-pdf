@@ -61,8 +61,10 @@ export class RemoveBlankPagesNode extends BaseWorkflowNode {
 
     return {
       pdf: await processBatch(pdfInputs, async (input) => {
-        const pdfjsDoc = await pdfjsLib.getDocument({ data: input.bytes })
-          .promise;
+        // PDF.js takes over the bytes it is given; they are read again below.
+        const pdfjsDoc = await pdfjsLib.getDocument({
+          data: input.bytes.slice(),
+        }).promise;
         const srcDoc = await loadPdfDocument(input.bytes);
         const nonBlankIndices: number[] = [];
 

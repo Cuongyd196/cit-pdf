@@ -8,7 +8,8 @@ import {
   type OpenedFile,
   type EnsureResult,
   type InstallUpdateResult,
-  type PrinterInfo,
+  type PrinterCapabilities,
+  PrinterInfo,
   type PrintRequest,
   type PrintResult,
   type SaveMode,
@@ -78,6 +79,29 @@ const bridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.READ_OPENED_FILE, filePath);
   },
 
+  /** Size and version of an opened file, for reading it in parts. */
+  statOpenedFile: (
+    filePath: string
+  ): Promise<{ size: number; mtimeMs: number }> => {
+    return ipcRenderer.invoke(IPC_CHANNELS.STAT_OPENED_FILE, filePath);
+  },
+
+  /** Bytes begin..end (end excluded); fails if the file changed since. */
+  readOpenedRange: (
+    filePath: string,
+    begin: number,
+    end: number,
+    mtimeMs: number
+  ): Promise<Uint8Array> => {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.READ_OPENED_RANGE,
+      filePath,
+      begin,
+      end,
+      mtimeMs
+    );
+  },
+
   openExternal: (url: string): Promise<void> => {
     return ipcRenderer.invoke(IPC_CHANNELS.OPEN_EXTERNAL, url);
   },
@@ -91,6 +115,20 @@ const bridge = {
 
   listPrinters: (): Promise<PrinterInfo[]> => {
     return ipcRenderer.invoke(IPC_CHANNELS.LIST_PRINTERS);
+  },
+
+  /** Opens the OS printing-preferences dialog for one printer (Windows). */
+  openPrinterPreferences: (deviceName: string): Promise<boolean> => {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.OPEN_PRINTER_PREFERENCES,
+      deviceName
+    );
+  },
+
+  printerCapabilities: (
+    deviceName: string
+  ): Promise<PrinterCapabilities | null> => {
+    return ipcRenderer.invoke(IPC_CHANNELS.PRINTER_CAPABILITIES, deviceName);
   },
 
   // Prints the page as it currently renders for print media, without

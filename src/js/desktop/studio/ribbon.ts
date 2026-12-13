@@ -1,6 +1,6 @@
 /**
  * The viewer's ribbon: a row of tabs (Đọc, Trang, Sửa, Chuyển đổi, Tối ưu &
- * bảo mật, Tất cả công cụ) with Studio's Undo/Redo/Save at its end, and the
+ * bảo mật, Tất cả công cụ) below the file actions, and the
  * chosen tab's toolbar under it. Built from commands.ts; the Trang tab shows
  * the page grid in place of the reader, "All tools" a panel on the left.
  */
@@ -81,7 +81,17 @@ export function createRibbon(options: RibbonOptions): Ribbon {
   const top = make('div', 'ribbon-top');
   const tabList = make('div', 'ribbon-tabs');
   tabList.setAttribute('role', 'tablist');
+  tabList.setAttribute('aria-label', ds('ribbonWorkspace'));
   top.append(tabList);
+  const editShortcut = make('button', 'ribbon-edit-shortcut');
+  editShortcut.type = 'button';
+  editShortcut.title = ds('studioEditTextHint');
+  editShortcut.append(icon('text-aa'), make('span', '', ds('studioEditText')));
+  editShortcut.addEventListener('click', () => {
+    setTab('edit');
+    studio?.openTool('edit-text');
+  });
+  top.append(editShortcut);
   const bar = make('div', 'ribbon-bar');
   bar.setAttribute('role', 'toolbar');
   host.replaceChildren(top, bar);
@@ -178,6 +188,31 @@ export function createRibbon(options: RibbonOptions): Ribbon {
     tabButtons.set(t.id, button);
     tabList.append(button);
   }
+  tabList.addEventListener('keydown', (event) => {
+    const index = tabs.findIndex((t) => tabButtons.get(t.id) === event.target);
+    if (index < 0) return;
+    let next: number;
+    switch (event.key) {
+      case 'ArrowRight':
+        next = (index + 1) % tabs.length;
+        break;
+      case 'ArrowLeft':
+        next = (index + tabs.length - 1) % tabs.length;
+        break;
+      case 'Home':
+        next = 0;
+        break;
+      case 'End':
+        next = tabs.length - 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const id = tabs[next].id;
+    if (tab !== id) setTab(id);
+    tabButtons.get(id)?.focus();
+  });
 
   function setTab(next: ShownTab): void {
     if (next === tab && next !== 'all') return;
@@ -240,7 +275,7 @@ export function createRibbon(options: RibbonOptions): Ribbon {
     if (command.action.kind !== 'studio' || !studio) return false;
     return (
       studio.shownTool() === command.action.tool ||
-      (command.action.tool === 'edit' && studio.isEditing())
+      studio.editingTool() === command.action.tool
     );
   }
 
@@ -254,11 +289,22 @@ export function createRibbon(options: RibbonOptions): Ribbon {
   }
 
   function renderBar(): void {
-    const items: HTMLElement[] = [];
-    const ends: HTMLElement[] = [];
+    const groups = new Map<string, HTMLElement>();
+    const sections: HTMLElement[] = [];
     for (const command of RIBBON_COMMANDS.filter((c) => c.tab === tab)) {
       const look = commandLabel(command);
       if (!look) continue;
+      let commands = groups.get(command.group);
+      if (!commands) {
+        const group = make('div', 'ribbon-group');
+        const caption = ds(command.group);
+        group.setAttribute('role', 'group');
+        group.setAttribute('aria-label', caption);
+        commands = make('div', 'ribbon-group-commands');
+        group.append(commands, make('span', 'ribbon-group-caption', caption));
+        groups.set(command.group, commands);
+        sections.push(group);
+      }
       const button = look.href
         ? Object.assign(make('a', 'pdf-view-action ribbon-command'), {
             href: look.href,
@@ -278,19 +324,18 @@ export function createRibbon(options: RibbonOptions): Ribbon {
         (button as HTMLButtonElement).disabled = !isEnabled(command);
       }
       button.classList.toggle('active', isActive(command));
-      const target = command.end ? ends : items;
-      if (command.group && target.length > 0) {
-        target.push(make('span', 'pdf-view-actions-divider'));
-      }
-      target.push(button);
+      commands.append(button);
     }
-    if (ends.length) {
-      const spacer = make('span', 'ribbon-spacer');
-      items.push(spacer, ...ends);
-    }
-    bar.replaceChildren(...items);
-    bar.classList.toggle('hidden', items.length === 0);
-    options.showViewerToolbar(items.length === 0);
+    bar.replaceChildren(...sections);
+    // The full editor supplies its own tools until Done or Cancel.
+    bar.classList.toggle(
+      'hidden',
+      sections.length === 0 || (tab === 'edit' && !!studio?.isEditing())
+    );
+    options.showViewerToolbar(sections.length === 0);
+    editShortcut.hidden = tab !== 'read';
+    editShortcut.disabled =
+      !studio || studio.isBusy() || !!studio.editingTool();
     rewriteLinks();
   }
 
@@ -299,6 +344,7 @@ export function createRibbon(options: RibbonOptions): Ribbon {
       const on = id === tab;
       button.classList.toggle('active', on);
       button.setAttribute('aria-selected', String(on));
+      button.tabIndex = on ? 0 : -1;
     }
     panel.classList.toggle('hidden', tab !== 'all');
     // "All tools" can be the remembered tab, shown without setTab: fill it.
@@ -336,7 +382,7 @@ export function createRibbon(options: RibbonOptions): Ribbon {
   });
 
   return {
-    clusterHost: top,
+    clusterHost: document.getElementById('viewer-file-actions') ?? top,
     attach(api) {
       studio = api;
       if (container) {

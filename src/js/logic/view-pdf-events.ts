@@ -18,3 +18,19 @@ export const VIEWER_SELECT_EVENT = 'cit:viewer-select';
 export interface ViewerSelectDetail {
   index: number;
 }
+
+/** A tab was right-clicked: the shell shows a menu for it. */
+export const VIEWER_TAB_MENU_EVENT = 'cit:viewer-tab-menu';
+
+export interface ViewerTabMenuDetail {
+  file: File;
+  /** Where to show the menu (CSS pixels in the page). */
+  x: number;
+  y: number;
+  /** Other tabs are open too. */
+  hasOthers: boolean;
+  /** Asks about unsaved changes; false when the tab has to stay. */
+  mayLeave(): Promise<boolean>;
+  /** Closes the tab without asking. */
+  close(): void;
+}

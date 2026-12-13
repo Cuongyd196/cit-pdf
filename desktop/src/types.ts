@@ -76,6 +76,14 @@ export interface PrinterInfo {
   isDefault: boolean;
 }
 
+/** What a printer's driver says it can do. */
+export interface PrinterCapabilities {
+  /** Sizes in points, portrait. */
+  papers: Array<{ name: string; width: number; height: number }>;
+  duplex: boolean;
+  color: boolean;
+}
+
 export const PRINT_PAPER_SIZES = ['A3', 'A4', 'A5', 'Letter', 'Legal'] as const;
 export type PrintPaperSize = (typeof PRINT_PAPER_SIZES)[number];
 
@@ -86,16 +94,27 @@ export interface PrintRequest {
   deviceName: string;
   copies: number;
   paperSize: PrintPaperSize;
+  /** A paper of another size, in points, portrait; instead of paperSize. */
+  customPaper?: { width: number; height: number };
   landscape: boolean;
   duplexMode: PrintDuplexMode;
   color: boolean;
   /** Keep content inside the printer's printable area. */
   printableArea: boolean;
+  /** Collate multiple copies (Chromium / window print). Default true. */
+  collate?: boolean;
   /**
-   * The PDF itself. When given, it is printed through Chromium's PDF viewer,
-   * which keeps text and lines as vectors, instead of the window.
+   * Show the OS print dialog so the user can open printer Properties /
+   * advanced settings for this job. The PDF (when given) is what is printed.
+   */
+  systemDialog?: boolean;
+  /**
+   * The PDF itself. Printed via the OS (Windows Print/PrintTo) or Chromium's
+   * PDF viewer so text and lines stay vectors, instead of the window.
    */
   pdf?: Uint8Array;
+  /** A file the user opened, to print as it is on disk instead of `pdf`. */
+  pdfPath?: string;
 }
 
 export interface PrintResult {
@@ -149,6 +168,8 @@ export const IPC_CHANNELS = {
   FILE_OPENED: 'bento:file-opened',
   FIND_TOOL: 'bento:find-tool',
   TAKE_OPENED_FILE: 'bento:take-opened-file',
+  STAT_OPENED_FILE: 'bento:stat-opened-file',
+  READ_OPENED_RANGE: 'bento:read-opened-range',
   READ_OPENED_FILE: 'bento:read-opened-file',
   ENSURE_MODULES: 'bento:ensure-modules',
   MODULE_PROGRESS: 'bento:module-progress',
@@ -157,6 +178,8 @@ export const IPC_CHANNELS = {
   OPEN_EXTERNAL: 'bento:open-external',
   SHOW_SAVE_DIALOG: 'bento:show-save-dialog',
   LIST_PRINTERS: 'bento:list-printers',
+  OPEN_PRINTER_PREFERENCES: 'bento:open-printer-preferences',
+  PRINTER_CAPABILITIES: 'bento:printer-capabilities',
   PRINT: 'bento:print',
   SET_LANGUAGE: 'bento:set-language',
   REGISTER_PICKED_FILE: 'bento:register-picked-file',

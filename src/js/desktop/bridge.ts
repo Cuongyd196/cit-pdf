@@ -83,6 +83,14 @@ export interface PrinterInfo {
   isDefault: boolean;
 }
 
+/** What a printer's driver says it can do. */
+export interface PrinterCapabilities {
+  /** Sizes in points, portrait. */
+  papers: Array<{ name: string; width: number; height: number }>;
+  duplex: boolean;
+  color: boolean;
+}
+
 export type PrintPaperSize = 'A3' | 'A4' | 'A5' | 'Letter' | 'Legal';
 export type PrintDuplexMode = 'simplex' | 'longEdge' | 'shortEdge';
 
@@ -90,12 +98,19 @@ export interface PrintRequest {
   deviceName: string;
   copies: number;
   paperSize: PrintPaperSize;
+  /** A paper of another size, in points, portrait; instead of paperSize. */
+  customPaper?: { width: number; height: number };
   landscape: boolean;
   duplexMode: PrintDuplexMode;
   color: boolean;
   printableArea: boolean;
-  /** The PDF itself, printed as vectors through Chromium's PDF viewer. */
+  collate?: boolean;
+  /** OS print dialog (per-job Properties / advanced settings). */
+  systemDialog?: boolean;
+  /** The PDF itself, printed as vectors (OS or Chromium), not the window. */
   pdf?: Uint8Array;
+  /** A file the user opened, printed as it is on disk instead of `pdf`. */
+  pdfPath?: string;
 }
 
 export interface PrintResult {
@@ -122,7 +137,17 @@ interface DesktopBridge {
   onFindTool?(cb: () => void): () => void;
   takeOpenedFile(): Promise<OpenedFile | null>;
   readOpenedFile(path: string): Promise<Uint8Array>;
+  statOpenedFile?(path: string): Promise<{ size: number; mtimeMs: number }>;
+  readOpenedRange?(
+    path: string,
+    begin: number,
+    end: number,
+    mtimeMs: number
+  ): Promise<Uint8Array>;
   listPrinters(): Promise<PrinterInfo[]>;
+  /** Opens the printer's own preferences / advanced settings (Windows). */
+  openPrinterPreferences?(deviceName: string): Promise<boolean>;
+  printerCapabilities?(deviceName: string): Promise<PrinterCapabilities | null>;
   print(request: PrintRequest): Promise<PrintResult>;
   setLanguage(lang: string): void;
   registerPickedFile(file: File): Promise<OpenedFile | null>;

@@ -29,7 +29,8 @@ import {
   type ModuleProgress,
   type ModuleStatus,
   type OpenedFile,
-  type PrinterInfo,
+  type PrinterCapabilities,
+  PrinterInfo,
   type PrintDuplexMode,
   type PrintPaperSize,
   type PrintRequest,
@@ -588,6 +589,67 @@ ipcMain.handle(
   }
 );
 
+// Large files are read in parts, as the viewer asks for them, so they never
+// sit in memory whole.
+ipcMain.handle(
+  IPC_CHANNELS.STAT_OPENED_FILE,
+  async (
+    _event,
+    filePath: string
+  ): Promise<{ size: number; mtimeMs: number }> => {
+    if (!allowedOpenPaths.has(filePath)) {
+      throw new Error('File was not opened by the user');
+    }
+    const { size, mtimeMs } = await fs.promises.stat(filePath);
+    return { size, mtimeMs };
+  }
+);
+
+ipcMain.handle(
+  IPC_CHANNELS.READ_OPENED_RANGE,
+  async (
+    _event,
+    filePath: string,
+    begin: number,
+    end: number,
+    mtimeMs: number
+  ): Promise<Uint8Array> => {
+    if (!allowedOpenPaths.has(filePath)) {
+      throw new Error('File was not opened by the user');
+    }
+    const handle = await fs.promises.open(filePath, 'r');
+    try {
+      const stat = await handle.stat();
+      // Parts of two versions of a file would make a broken document.
+      if (stat.mtimeMs !== mtimeMs) throw new Error('File changed on disk');
+      if (
+        !Number.isSafeInteger(begin) ||
+        !Number.isSafeInteger(end) ||
+        begin < 0 ||
+        end <= begin ||
+        end > stat.size
+      ) {
+        throw new Error('Bad range');
+      }
+      const bytes = new Uint8Array(end - begin);
+      let done = 0;
+      while (done < bytes.length) {
+        const { bytesRead } = await handle.read(
+          bytes,
+          done,
+          bytes.length - done,
+          begin + done
+        );
+        if (bytesRead === 0) throw new Error('File changed on disk');
+        done += bytesRead;
+      }
+      return bytes;
+    } finally {
+      await handle.close();
+    }
+  }
+);
+
 ipcMain.handle(
   IPC_CHANNELS.OPEN_EXTERNAL,
   async (_event, url: string): Promise<void> => {
@@ -907,10 +969,437 @@ ipcMain.handle(
   }
 );
 
+/**
+ * Opens the driver's Printing Preferences dialog for `deviceName`
+ * (tray, quality, watermark, …). Windows only — other platforms have no
+ * stable equivalent short of the full system print dialog.
+ */
+ipcMain.handle(
+  IPC_CHANNELS.OPEN_PRINTER_PREFERENCES,
+  async (event, deviceName: string): Promise<boolean> => {
+    if (typeof deviceName !== 'string' || !deviceName.trim()) return false;
+    const known = await event.sender.getPrintersAsync();
+    if (!known.some((printer) => printer.name === deviceName)) return false;
+
+    if (process.platform === 'win32') {
+      return new Promise((resolve) => {
+        // /e = Printing Preferences. Must stay detached: rundll32 owns the
+        // dialog, and killing it (execFile timeout) closes the window the
+        // moment it appears — "opens then shuts itself".
+        const child = spawn(
+          'rundll32.exe',
+          ['printui.dll,PrintUIEntry', '/n', deviceName, '/e'],
+          { detached: true, stdio: 'ignore', windowsHide: true }
+        );
+        child.once('error', (error) => {
+          console.error('[Main] Open printer preferences failed:', error);
+          resolve(false);
+        });
+        child.once('spawn', () => {
+          child.unref();
+          resolve(true);
+        });
+      });
+    }
+
+    if (process.platform === 'darwin') {
+      // System Settings → Printers & Scanners; no per-printer prefs deep-link.
+      return shell
+        .openExternal('x-apple.systempreferences:com.apple.preference.print')
+        .then(() => true)
+        .catch(() => false);
+    }
+
+    return false;
+  }
+);
+
+const printerCapabilities = new Map<string, PrinterCapabilities>();
+
+// Read from the driver in a process of its own: one that cannot reach its
+// printer may take most of a minute to answer.
+ipcMain.handle(
+  IPC_CHANNELS.PRINTER_CAPABILITIES,
+  async (event, deviceName: unknown): Promise<PrinterCapabilities | null> => {
+    if (process.platform !== 'win32' || typeof deviceName !== 'string') {
+      return null;
+    }
+    const known = printerCapabilities.get(deviceName);
+    if (known) return known;
+    const printers = await event.sender.getPrintersAsync();
+    if (!printers.some((p) => p.name === deviceName)) return null;
+    const script = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Drawing
+$s = New-Object System.Drawing.Printing.PrinterSettings
+$s.PrinterName = $env:CIT_PRINT_PRINTER
+if (-not $s.IsValid) { exit 1 }
+@{
+  duplex = $s.CanDuplex
+  color = $s.SupportsColor
+  papers = @($s.PaperSizes | ForEach-Object { @{ name = $_.PaperName; width = $_.Width * 0.72; height = $_.Height * 0.72 } })
+} | ConvertTo-Json -Depth 4 -Compress`;
+    return new Promise((resolve) => {
+      execFile(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-EncodedCommand',
+          Buffer.from(script, 'utf16le').toString('base64'),
+        ],
+        {
+          timeout: 60_000,
+          windowsHide: true,
+          encoding: 'utf8',
+          env: { ...process.env, CIT_PRINT_PRINTER: deviceName },
+        },
+        (error, out) => {
+          try {
+            if (error) throw error;
+            const read = JSON.parse(out) as PrinterCapabilities;
+            printerCapabilities.set(deviceName, read);
+            resolve(read);
+          } catch (e) {
+            console.warn('[Main] Could not ask the printer:', e);
+            resolve(null);
+          }
+        }
+      );
+    });
+  }
+);
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   return Promise.race([promise, sleep(ms).then(() => null)]);
+}
+
+/** How long a print job may take to be handed over, however small. */
+const VECTOR_PRINT_TIMEOUT_MS = 180_000;
+/** Extra waiting time per megabyte, for large files. */
+const PRINT_MS_PER_MB = 300;
+/** Raster/window print: same hang risk, shorter than leaving the dialog stuck. */
+const WINDOW_PRINT_TIMEOUT_MS = 60_000;
+/** The reader opens the temp file after Start-Process returns; delete later. */
+const PRINT_TEMP_KEEP_MS = 120_000;
+
+function deletePrintTempLater(file: string): void {
+  setTimeout(() => {
+    fs.promises.rm(file, { force: true }).catch(() => {});
+  }, PRINT_TEMP_KEEP_MS);
+}
+
+/** IPC may hand a Buffer or ArrayBuffer; normalise before writing/printing. */
+function asPdfBytes(value: unknown): Uint8Array | null {
+  if (value instanceof Uint8Array && value.byteLength > 0) return value;
+  if (value instanceof ArrayBuffer && value.byteLength > 0) {
+    return new Uint8Array(value);
+  }
+  if (
+    value &&
+    typeof value === 'object' &&
+    'buffer' in value &&
+    (value as { buffer: unknown }).buffer instanceof ArrayBuffer
+  ) {
+    const view = value as ArrayBufferView;
+    if (view.byteLength > 0) {
+      return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    }
+  }
+  return null;
+}
+
+/**
+ * ProgIds of PDF readers that register shell\print.
+ * The user's .pdf association is often CIT-PDF itself (no print verb), so
+ * we look these up directly instead of printing "with the default app".
+ */
+const PDF_READER_PROGIDS = [
+  'FoxitReader.Document',
+  'AcroExch.Document.DC',
+  'AcroExch.Document',
+  'Acrobat.Document.DC',
+  'SumatraPDF',
+  'PDFXEdit.PDF',
+];
+
+function regDefault(key: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      'reg',
+      ['query', key, '/ve'],
+      { encoding: 'utf8', timeout: 3000, windowsHide: true },
+      (error, out) =>
+        resolve(
+          error ? null : /REG_SZ\s+(.+)\s*$/m.exec(out)?.[1]?.trim() || null
+        )
+    );
+  });
+}
+
+function isOurExecutable(exe: string): boolean {
+  const base = path.basename(exe).toLowerCase();
+  return (
+    base.includes('cit-pdf') ||
+    base === path.basename(process.execPath).toLowerCase()
+  );
+}
+
+/** Split a registry command line, keeping quoted paths intact. */
+function splitCommandLine(line: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let quoted = false;
+  for (const ch of line) {
+    if (ch === '"') {
+      quoted = !quoted;
+      continue;
+    }
+    if (!quoted && /\s/.test(ch)) {
+      if (current) parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current) parts.push(current);
+  return parts;
+}
+
+/**
+ * The print command of an installed PDF reader, or null when
+ * none is installed (Edge/Chrome/CIT-PDF do not count — they cannot silent-
+ * print a PDF file). %1 stands for the file.
+ */
+async function readerPrintCommand(): Promise<string | null> {
+  for (const progId of PDF_READER_PROGIDS) {
+    const command = await regDefault(`HKCR\\${progId}\\shell\\print\\command`);
+    if (!command) continue;
+    const exe = splitCommandLine(command)[0];
+    if (!exe || isOurExecutable(exe) || !fs.existsSync(exe)) continue;
+    return command;
+  }
+  return null;
+}
+
+/**
+ * Launch a print helper and return as soon as it starts. Waiting for exit
+ * would hold our dialog open while Foxit/Acrobat shows a splash for many
+ * seconds then quit — "print window opens then closes by itself".
+ */
+function runDetached(command: string, args: string[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.once('error', (error) => {
+      console.error('[Main] Print helper failed:', command, error.message);
+      resolve(false);
+    });
+    child.once('spawn', () => {
+      child.unref();
+      resolve(true);
+    });
+  });
+}
+
+/**
+ * Windows: opens the print dialog of an installed PDF reader (Foxit, Adobe,
+ * Sumatra, PDF-XChange) on the file. False when none is installed. Never
+ * goes by the .pdf association, which may be CIT-PDF itself.
+ */
+async function printPdfViaWindowsShell(file: string): Promise<boolean> {
+  const template = await readerPrintCommand();
+  if (!template) return false;
+  const [exe, ...args] = splitCommandLine(template)
+    .map((part) => part.replaceAll('%1', file))
+    .filter((part) => part !== '');
+  return exe ? runDetached(exe, args) : false;
+}
+
+interface VectorPrintOptions {
+  deviceName: string;
+  /** Microns, for a paper Chromium has no name for. */
+  customPaper: { width: number; height: number } | null;
+  copies: number;
+  paperSize: PrintPaperSize;
+  landscape: boolean;
+  duplexMode: PrintDuplexMode;
+  color: boolean;
+  printableArea: boolean;
+  collate: boolean;
+  systemDialog: boolean;
+  dryRunPath?: string;
+}
+
+/**
+ * Native Windows print: Windows.Data.Pdf (built into Windows 10/11) draws
+ * each page and System.Drawing.Printing sends it to the spooler. No Foxit,
+ * Adobe or other PDF app. The system-dialog mode is the real Windows print
+ * dialog, Properties included.
+ *
+ * Pages are bitmaps (Windows has no public "print this PDF as vectors" API).
+ * A installed reader is still preferred when it can honour the job, because
+ * that path stays vector.
+ */
+function printPdfViaWindowsNative(
+  file: string,
+  options: VectorPrintOptions
+): Promise<'ok' | 'cancel' | 'fail' | 'timeout'> {
+  const script = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+$null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime]
+$null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
+
+function Await-Op($op, $type) {
+  $method = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1'
+  } | Select-Object -First 1).MakeGenericMethod($type)
+  $task = $method.Invoke($null, @($op))
+  $task.Wait()
+  return $task.Result
+}
+function Await-Act($act) {
+  $method = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and -not $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+  } | Select-Object -First 1
+  $task = $method.Invoke($null, @($act))
+  $task.Wait()
+}
+
+$file = Await-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:CIT_PRINT_FILE)) ([Windows.Storage.StorageFile])
+$pdf = Await-Op ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+
+$doc = New-Object System.Drawing.Printing.PrintDocument
+$doc.PrinterSettings.PrinterName = $env:CIT_PRINT_PRINTER
+if (-not $doc.PrinterSettings.IsValid) { throw 'Unknown printer' }
+$copies = [int]$env:CIT_PRINT_COPIES
+if ($copies -lt 1) { $copies = 1 }
+if ($copies -gt 999) { $copies = 999 }
+$doc.PrinterSettings.Copies = [int16]$copies
+$doc.PrinterSettings.Collate = $env:CIT_PRINT_COLLATE -eq '1'
+$doc.DefaultPageSettings.Landscape = $env:CIT_PRINT_LANDSCAPE -eq '1'
+$doc.DefaultPageSettings.Color = $env:CIT_PRINT_COLOR -ne '0'
+$doc.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 0, 0)
+if ($doc.PrinterSettings.CanDuplex) {
+  $doc.PrinterSettings.Duplex = switch ($env:CIT_PRINT_DUPLEX) {
+    'longEdge' { [System.Drawing.Printing.Duplex]::Vertical }
+    'shortEdge' { [System.Drawing.Printing.Duplex]::Horizontal }
+    default { [System.Drawing.Printing.Duplex]::Simplex }
+  }
+}
+$kind = switch ($env:CIT_PRINT_PAPER) {
+  'A3' { 8 } 'A5' { 11 } 'Letter' { 1 } 'Legal' { 5 } default { 9 }
+}
+$paper = $doc.PrinterSettings.PaperSizes | Where-Object { [int]$_.RawKind -eq $kind } | Select-Object -First 1
+if ($paper) { $doc.DefaultPageSettings.PaperSize = $paper }
+
+$script:pageIndex = 0
+$doc.add_PrintPage({
+  param($sender, $ev)
+  $page = $pdf.GetPage([uint32]$script:pageIndex)
+  $dpi = 600
+  if ($pdf.PageCount -gt 20) { $dpi = 300 }
+  $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+  $opts.DestinationWidth = [uint32][Math]::Max(1, [Math]::Ceiling($page.Size.Width / 96.0 * $dpi))
+  $opts.DestinationHeight = [uint32][Math]::Max(1, [Math]::Ceiling($page.Size.Height / 96.0 * $dpi))
+  $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+  Await-Act ($page.RenderToStreamAsync($ras, $opts))
+  $ras.Seek(0)
+  $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsStream($ras)
+  $stream.Position = 0
+  $bmp = New-Object System.Drawing.Bitmap $stream
+  $ev.Graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $ev.Graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+  $bounds = $ev.MarginBounds
+  if ($env:CIT_PRINT_FIT -eq '1') {
+    $ev.Graphics.DrawImage($bmp, $bounds)
+  } else {
+    $wantW = [int]($page.Size.Width / 96.0 * 100)
+    $wantH = [int]($page.Size.Height / 96.0 * 100)
+    $scale = [Math]::Min(1.0, [Math]::Min($bounds.Width / [double]$wantW, $bounds.Height / [double]$wantH))
+    $dw = [Math]::Max(1, [int]($wantW * $scale))
+    $dh = [Math]::Max(1, [int]($wantH * $scale))
+    $x = $bounds.X + [int](($bounds.Width - $dw) / 2)
+    $y = $bounds.Y + [int](($bounds.Height - $dh) / 2)
+    $ev.Graphics.DrawImage($bmp, $x, $y, $dw, $dh)
+  }
+  $bmp.Dispose()
+  $stream.Dispose()
+  $ras.Dispose()
+  $script:pageIndex++
+  $ev.HasMorePages = $script:pageIndex -lt $pdf.PageCount
+})
+
+if ($env:CIT_PRINT_DIALOG -eq '1') {
+  $dlg = New-Object System.Windows.Forms.PrintDialog
+  $dlg.Document = $doc
+  $dlg.UseEXDialog = $true
+  $dlg.AllowPrintToFile = $false
+  $dlg.AllowSomePages = $false
+  if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { exit 2 }
+}
+$doc.Print()
+exit 0
+`;
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-STA',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-EncodedCommand',
+        encoded,
+      ],
+      {
+        timeout: options.systemDialog ? 300_000 : 120_000,
+        windowsHide: !options.systemDialog,
+        env: {
+          ...process.env,
+          CIT_PRINT_FILE: file,
+          CIT_PRINT_PRINTER: options.deviceName,
+          CIT_PRINT_COPIES: String(options.copies),
+          CIT_PRINT_PAPER: options.paperSize,
+          CIT_PRINT_LANDSCAPE: options.landscape ? '1' : '0',
+          CIT_PRINT_DUPLEX: options.duplexMode,
+          CIT_PRINT_COLOR: options.color ? '1' : '0',
+          CIT_PRINT_COLLATE: options.collate ? '1' : '0',
+          CIT_PRINT_FIT: options.printableArea ? '1' : '0',
+          CIT_PRINT_DIALOG: options.systemDialog ? '1' : '0',
+        },
+      },
+      (error) => {
+        if (!error) {
+          resolve('ok');
+          return;
+        }
+        const code =
+          typeof error === 'object' && error && 'code' in error
+            ? (error as { code?: number | string }).code
+            : undefined;
+        if (code === 2) {
+          resolve('cancel');
+          return;
+        }
+        console.error('[Main] Native Windows print failed:', error);
+        // Stopped part way: some pages may have reached the printer.
+        resolve(error.killed ? 'timeout' : 'fail');
+      }
+    );
+  });
 }
 
 /**
@@ -920,8 +1409,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
  * that is not found (a later Chromium may change it), a first-page print to
  * memory, with a time limit, tells instead.
  */
-async function pdfViewerReady(win: BrowserWindow): Promise<boolean> {
-  const deadline = Date.now() + 60_000;
+async function pdfViewerReady(
+  win: BrowserWindow,
+  waitMs: number
+): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
   let progressUnknownSince = 0;
   while (Date.now() < deadline) {
     if (win.isDestroyed()) return false;
@@ -950,7 +1442,7 @@ async function pdfViewerReady(win: BrowserWindow): Promise<boolean> {
         if (Date.now() - progressUnknownSince > 3000) {
           const probe = await withTimeout(
             win.webContents.printToPDF({ pageRanges: '1' }).catch(() => null),
-            10_000
+            8_000
           );
           return !!probe && probe.length > 0;
         }
@@ -963,34 +1455,49 @@ async function pdfViewerReady(win: BrowserWindow): Promise<boolean> {
   return false;
 }
 
-interface VectorPrintOptions {
-  deviceName: string;
-  copies: number;
-  paperSize: PrintPaperSize;
-  landscape: boolean;
-  duplexMode: PrintDuplexMode;
-  color: boolean;
-  printableArea: boolean;
-  dryRunPath?: string;
-}
+const PRINT_DPI = { horizontal: 600, vertical: 600 };
 
 /**
- * Prints a PDF through Chromium's PDF viewer in a hidden window. The viewer
- * hands the printer the pages as PDFium draws them, text and lines as
- * vectors, so print comes out as sharp as from any PDF reader. (Printing
- * pages drawn as pictures blurred small text and table lines.)
+ * Prints a PDF through Chromium's PDF viewer in a hidden window, which keeps
+ * text and lines as vectors. On Windows the system dialog is the PDF
+ * reader's or Windows' own, and pages are drawn by Windows when the viewer
+ * cannot load the file. Once a job is sent there is no second way: it may
+ * still come out, and the pages would print twice.
  */
 async function printPdfVector(
-  bytes: Uint8Array,
+  source: Uint8Array | string,
   options: VectorPrintOptions
 ): Promise<PrintResult> {
-  const file = path.join(
-    os.tmpdir(),
-    `cit-pdf-print-${crypto.randomUUID()}.pdf`
-  );
+  const isTemp = typeof source !== 'string';
+  const file = isTemp
+    ? path.join(os.tmpdir(), `cit-pdf-print-${crypto.randomUUID()}.pdf`)
+    : source;
   let win: BrowserWindow | null = null;
+  let keepTemp = false;
   try {
-    await fs.promises.writeFile(file, bytes);
+    if (typeof source !== 'string') await fs.promises.writeFile(file, source);
+    const { size } = await fs.promises.stat(file);
+    const extraMs = (size / 1e6) * PRINT_MS_PER_MB;
+
+    if (options.dryRunPath) {
+      // Need the Chromium viewer only to re-encode for the dry-run file.
+    } else if (process.platform === 'win32' && options.systemDialog) {
+      // A PDF reader's own dialog keeps vectors.
+      const handedOff = await printPdfViaWindowsShell(file);
+      if (handedOff) {
+        keepTemp = true;
+        return { success: true };
+      }
+      // Built-in Windows print: spooler + Windows.Data.Pdf. Applies paper,
+      // duplex, colour and the real Windows print dialog. No extra app.
+      const native = await printPdfViaWindowsNative(file, options);
+      if (native === 'ok') return { success: true };
+      if (native === 'cancel') {
+        return { success: false, error: 'Print job canceled' };
+      }
+      console.warn('[Main] Native Windows print failed; trying Chromium');
+    }
+
     win = new BrowserWindow({
       show: false,
       webPreferences: {
@@ -1004,12 +1511,32 @@ async function printPdfVector(
     win.webContents.on('will-navigate', (e) => e.preventDefault());
     await win.loadFile(file);
 
-    if (!(await pdfViewerReady(win)))
+    if (!(await pdfViewerReady(win, 60_000 + extraMs))) {
+      // Nothing was sent to the printer yet, so another way is safe.
+      if (process.platform === 'win32' && !options.systemDialog) {
+        win.destroy();
+        const native = await printPdfViaWindowsNative(file, options);
+        return native === 'ok'
+          ? { success: true }
+          : {
+              success: false,
+              error:
+                native === 'timeout'
+                  ? 'Printer did not answer'
+                  : 'vector-unavailable',
+            };
+      }
       return { success: false, error: 'vector-unavailable' };
+    }
 
     if (options.dryRunPath) {
       const pdf = await win.webContents.printToPDF({
-        pageSize: options.paperSize,
+        pageSize: options.customPaper
+          ? {
+              width: options.customPaper.width / 25400,
+              height: options.customPaper.height / 25400,
+            }
+          : options.paperSize,
         landscape: options.landscape,
         margins: { top: 0, bottom: 0, left: 0, right: 0 },
       });
@@ -1017,32 +1544,48 @@ async function printPdfVector(
       return { success: true };
     }
 
+    const silent = !options.systemDialog;
     return await new Promise<PrintResult>((resolve) => {
-      // A job that never reports back must not hold the dialog forever. It
-      // may still come out, so this is an error, not a reason to print the
-      // pictures instead.
+      let settled = false;
+      const finish = (result: PrintResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      // A job that never reports back must not hold the dialog forever.
       const timer = setTimeout(
-        () => resolve({ success: false, error: 'Printer did not answer' }),
-        180_000
+        () => {
+          console.error('[Main] Chromium PDF print timed out');
+          finish({ success: false, error: 'Printer did not answer' });
+        },
+        (silent ? VECTOR_PRINT_TIMEOUT_MS : 300_000) + extraMs
       );
       win!.webContents.print(
         {
-          silent: true,
+          silent,
           printBackground: true,
-          deviceName: options.deviceName,
+          deviceName: silent ? options.deviceName : '',
           copies: options.copies,
-          collate: true,
-          pageSize: options.paperSize,
+          collate: options.collate,
+          pageSize: options.customPaper ?? options.paperSize,
           landscape: options.landscape,
           duplexMode: options.duplexMode,
           color: options.color,
+          dpi: PRINT_DPI,
           margins: {
             marginType: options.printableArea ? 'printableArea' : 'none',
           },
         },
         (success, failureReason) => {
-          clearTimeout(timer);
-          resolve(success ? { success } : { success, error: failureReason });
+          finish(
+            success
+              ? { success }
+              : {
+                  success,
+                  error: failureReason || 'vector-unavailable',
+                }
+          );
         }
       );
     });
@@ -1050,9 +1593,30 @@ async function printPdfVector(
     console.error('[Main] Vector print failed:', e);
     return { success: false, error: 'vector-unavailable' };
   } finally {
-    if (win && !win.isDestroyed()) win.destroy();
-    fs.promises.rm(file, { force: true }).catch(() => {});
+    if (win && !win.isDestroyed()) {
+      // Give the spooler a moment to finish reading before tearing down.
+      await sleep(1500);
+      if (win && !win.isDestroyed()) win.destroy();
+    }
+    if (!isTemp) {
+      // The user's own file.
+    } else if (keepTemp) deletePrintTempLater(file);
+    else fs.promises.rm(file, { force: true }).catch(() => {});
   }
+}
+
+/** A paper size from the renderer, in points: 2.5 cm to 2 m a side. */
+function customPaperMicrons(
+  value: unknown
+): { width: number; height: number } | null {
+  if (!value || typeof value !== 'object') return null;
+  const { width, height } = value as Record<string, unknown>;
+  const microns = (points: unknown) =>
+    Math.round((Number(points) / 72) * 25400);
+  const size = { width: microns(width), height: microns(height) };
+  return [size.width, size.height].every((v) => v >= 25_000 && v <= 2_000_000)
+    ? size
+    : null;
 }
 
 ipcMain.handle(
@@ -1069,25 +1633,36 @@ ipcMain.handle(
       : 'simplex';
     const landscape = request.landscape === true;
     const copies = Math.min(999, Math.max(1, Math.floor(request.copies) || 1));
+    const collate = request.collate !== false;
+    const systemDialog = request.systemDialog === true;
+    const color = request.color !== false;
 
     // Development aid: write the print layout to a PDF instead of printing.
     const dryRunPath = process.env.CIT_PRINT_TO_FILE;
 
-    if (request.pdf instanceof Uint8Array && request.pdf.length > 0) {
-      if (!dryRunPath) {
+    const pdfSource =
+      typeof request.pdfPath === 'string' &&
+      allowedOpenPaths.has(request.pdfPath)
+        ? request.pdfPath
+        : asPdfBytes(request.pdf);
+    if (pdfSource) {
+      if (!dryRunPath && !systemDialog) {
         const known = await contents.getPrintersAsync();
         if (!known.some((printer) => printer.name === request.deviceName)) {
           return { success: false, error: 'Unknown printer' };
         }
       }
-      return printPdfVector(request.pdf, {
+      return printPdfVector(pdfSource, {
         deviceName: request.deviceName,
         copies,
         paperSize,
+        customPaper: customPaperMicrons(request.customPaper),
         landscape,
         duplexMode,
-        color: request.color !== false,
+        color,
         printableArea: request.printableArea === true,
+        collate,
+        systemDialog,
         dryRunPath,
       });
     }
@@ -1102,29 +1677,50 @@ ipcMain.handle(
       return { success: true };
     }
 
-    const printers = await contents.getPrintersAsync();
-    if (!printers.some((printer) => printer.name === request.deviceName)) {
-      return { success: false, error: 'Unknown printer' };
+    if (!systemDialog) {
+      const printers = await contents.getPrintersAsync();
+      if (!printers.some((printer) => printer.name === request.deviceName)) {
+        return { success: false, error: 'Unknown printer' };
+      }
     }
 
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (result: PrintResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(
+        () => {
+          console.error('[Main] Window print timed out');
+          finish({ success: false, error: 'Printer did not answer' });
+        },
+        systemDialog ? 300_000 : WINDOW_PRINT_TIMEOUT_MS
+      );
       contents.print(
         {
-          silent: true,
+          silent: !systemDialog,
           printBackground: true,
-          deviceName: request.deviceName,
+          deviceName: systemDialog ? '' : request.deviceName,
           copies,
-          collate: true,
+          collate,
           pageSize: paperSize,
           landscape,
           duplexMode,
-          color: request.color !== false,
+          color,
+          dpi: PRINT_DPI,
           margins: {
             marginType: request.printableArea ? 'printableArea' : 'none',
           },
         },
         (success, failureReason) => {
-          resolve(success ? { success } : { success, error: failureReason });
+          finish(
+            success
+              ? { success }
+              : { success, error: failureReason || 'Print job failed' }
+          );
         }
       );
     });

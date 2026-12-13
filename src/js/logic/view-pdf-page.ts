@@ -13,7 +13,9 @@ import {
 import {
   VIEWER_SELECT_EVENT,
   VIEWER_TABS_EVENT,
+  VIEWER_TAB_MENU_EVENT,
   type ViewerSelectDetail,
+  type ViewerTabMenuDetail,
   type ViewerTabsDetail,
 } from './view-pdf-events.js';
 import {
@@ -21,13 +23,36 @@ import {
   mayClose,
   provideViewerDocuments,
   VIEWER_PAGES_EVENT,
+  fileSource,
+  readInParts,
+  LARGE_FILE_BYTES,
+  type FileReading,
 } from './viewer-document.js';
 
 interface ViewerOptions {
   set(name: string, value: unknown): void;
 }
 
+interface RangeTransport {
+  onDataRange(begin: number, chunk: Uint8Array): void;
+}
+
+interface ViewerOpenArgs {
+  url?: string;
+  originalUrl?: string;
+  range?: RangeTransport;
+  rangeChunkSize?: number;
+  disableStream?: boolean;
+  disableAutoFetch?: boolean;
+}
+
 interface ViewerWindow extends Window {
+  pdfjsLib?: {
+    PDFDataRangeTransport: new (
+      length: number,
+      initialData: Uint8Array | null
+    ) => RangeTransport;
+  };
   PDFViewerApplicationOptions?: ViewerOptions;
   PDFViewerApplication?: {
     pdfDocument?:
@@ -35,7 +60,8 @@ interface ViewerWindow extends Window {
       | null;
     page?: number;
     pagesCount?: number;
-    open?: (args: { url: string; originalUrl?: string }) => Promise<void>;
+    open?: (args: ViewerOpenArgs) => Promise<void>;
+    setTitleUsingUrl?: (url: string, downloadUrl?: string | null) => void;
     eventBus?: {
       on(
         name: string,
@@ -56,6 +82,10 @@ interface ViewerTab {
   file: File;
   blobUrl: string;
   iframe: HTMLIFrameElement;
+  /** Set while the frame reads a large file in parts. */
+  readParts: (() => Promise<FileReading>) | null;
+  /** Those parts come from the file on disk, not from edited bytes. */
+  fromDisk?: boolean;
   /** Studio changed the document and the change is not saved yet. */
   dirty?: boolean;
 }
@@ -115,11 +145,30 @@ function renderTabs() {
       void requestClose(tab);
     });
 
-    item.append(name, close);
+    const fileIcon = document.createElement('i');
+    fileIcon.className = 'ph ph-file-pdf';
+    fileIcon.setAttribute('aria-hidden', 'true');
+    item.append(fileIcon, name, close);
     item.addEventListener('click', () => selectTab(tab));
     // Middle click closes, as in a browser.
     item.addEventListener('auxclick', (e) => {
       if (e.button === 1) void requestClose(tab);
+    });
+    item.addEventListener('contextmenu', (e) => {
+      if (!__DESKTOP__) return;
+      e.preventDefault();
+      document.dispatchEvent(
+        new CustomEvent<ViewerTabMenuDetail>(VIEWER_TAB_MENU_EVENT, {
+          detail: {
+            file: tab.file,
+            x: e.clientX,
+            y: e.clientY,
+            hasOthers: tabs.length > 1,
+            mayLeave: async () => !tab.dirty || mayClose(tab.file),
+            close: () => closeTab(tab),
+          },
+        })
+      );
     });
     return item;
   });
@@ -183,7 +232,8 @@ function closeTab(tab: ViewerTab) {
  * Desktop: route the viewer's print button and Ctrl+P to the app's own print
  * dialog, since the system dialog cannot show a preview for Electron.
  */
-function installDesktopPrint(iframe: HTMLIFrameElement) {
+function installDesktopPrint(tab: ViewerTab) {
+  const { iframe } = tab;
   const viewer = iframe.contentWindow as ViewerWindow | null;
   if (!viewer || typeof getBridge()?.print !== 'function') return;
 
@@ -198,6 +248,8 @@ function installDesktopPrint(iframe: HTMLIFrameElement) {
         pdfDocument,
         fontDocument,
         currentPage: app.page ?? 1,
+        // Only while the tab still shows the file as it is on disk.
+        filePath: tab.fromDisk ? fileSource(tab.file)?.path : undefined,
         systemPrint,
       })
     );
@@ -249,11 +301,22 @@ async function showBytes(file: File, bytes: Uint8Array): Promise<void> {
   if (!tab) return;
   const viewer = tab.iframe.contentWindow as ViewerWindow | null;
   const app = viewer?.PDFViewerApplication;
-  const blobUrl = URL.createObjectURL(
-    new Blob([bytes as BlobPart], { type: 'application/pdf' })
-  );
+  // Large: PDF.js reads from these bytes, instead of two more copies.
+  const inParts = bytes.length >= LARGE_FILE_BYTES;
+  const blobUrl = inParts
+    ? ''
+    : URL.createObjectURL(
+        new Blob([bytes as BlobPart], { type: 'application/pdf' })
+      );
   const old = tab.blobUrl;
   tab.blobUrl = blobUrl;
+  tab.fromDisk = false;
+  tab.readParts = inParts
+    ? async () => ({
+        size: bytes.length,
+        read: async (begin, end) => bytes.subarray(begin, end),
+      })
+    : null;
 
   if (!app?.open || !app.eventBus) {
     // Not loaded yet: start the frame over on the new bytes.
@@ -278,7 +341,8 @@ async function showBytes(file: File, bytes: Uint8Array): Promise<void> {
       { once: true }
     );
   });
-  await app.open({ url: blobUrl, originalUrl: file.name });
+  if (inParts) await openInParts(tab);
+  else await app.open({ url: blobUrl, originalUrl: file.name });
   await ready;
   URL.revokeObjectURL(old);
 }
@@ -301,6 +365,11 @@ provideViewerDocuments({
     return app?.pdfDocument ? (app.pagesCount ?? null) : null;
   },
   print: () => activeTab?.iframe.contentWindow?.print(),
+  currentPage: () => {
+    const app = (activeTab?.iframe.contentWindow as ViewerWindow | null)
+      ?.PDFViewerApplication;
+    return app?.pdfDocument ? (app.page ?? 1) : 1;
+  },
   goToPage: (page) => {
     const app = (activeTab?.iframe.contentWindow as ViewerWindow | null)
       ?.PDFViewerApplication;
@@ -315,7 +384,7 @@ provideViewerDocuments({
 let toolbarShown = true;
 
 function applyToolbarShown(iframe: HTMLIFrameElement) {
-  iframe.contentDocument?.documentElement.classList.toggle(
+  iframe.contentDocument?.documentElement?.classList.toggle(
     'cit-no-toolbar',
     !toolbarShown
   );
@@ -365,6 +434,62 @@ function mergeViewHistory(viewer: ViewerWindow, value: string): string {
   }
 }
 
+/**
+ * Shows a large file by reading only the parts PDF.js asks for, so opening
+ * it takes neither the time nor the memory of loading all of it.
+ */
+async function openInParts(tab: ViewerTab): Promise<void> {
+  const { readParts } = tab;
+  const viewer = tab.iframe.contentWindow as ViewerWindow | null;
+  const app = viewer?.PDFViewerApplication;
+  const Transport = viewer?.pdfjsLib?.PDFDataRangeTransport;
+  if (!readParts || !app?.open || !Transport) return;
+
+  let reading: FileReading;
+  try {
+    [reading] = await Promise.all([readParts(), app.initializedPromise]);
+  } catch (e) {
+    console.error('[Viewer] Could not read the file:', e);
+    showAlert(t('alert.title'), t('tools:viewPdf.invalidFile'));
+    return;
+  }
+
+  let reloading = false;
+  class PartsTransport extends Transport {
+    requestDataRange(begin: number, end: number) {
+      // PDF.js rounds up to whole chunks, past the end of the file.
+      reading.read(begin, Math.min(end, reading.size)).then(
+        (chunk) => this.onDataRange(begin, chunk),
+        (e) => {
+          console.error('[Viewer] Could not read part of the file:', e);
+          // The file changed on disk: start over on what is there now.
+          if (reloading || tab.readParts !== readParts) return;
+          reloading = true;
+          window.setTimeout(() => {
+            if (tabs.includes(tab) && tab.readParts === readParts) {
+              tab.iframe.contentWindow?.location.reload();
+            }
+          }, 1000);
+        }
+      );
+    }
+  }
+
+  // Closed, or given other bytes, in the meantime.
+  if (!tabs.includes(tab) || tab.readParts !== readParts) return;
+  app.setTitleUsingUrl?.(tab.file.name);
+  await app
+    .open({
+      range: new PartsTransport(reading.size, null),
+      // PDF.js looks at every page once: bigger parts would read it all.
+      rangeChunkSize: 64 * 1024,
+      disableStream: true,
+      disableAutoFetch: true,
+    })
+    // PDF.js shows the error itself.
+    .catch((e) => console.error('[Viewer] Could not open the file:', e));
+}
+
 /** Opens a file in a tab of its own and shows it. */
 function openFile(file: File) {
   if (!isPdf(file)) {
@@ -375,15 +500,22 @@ function openFile(file: File) {
   const container = document.getElementById('pdf-viewer-container');
   if (!container) return;
 
-  const blobUrl = URL.createObjectURL(file);
+  const readParts = readInParts(file);
+  const blobUrl = readParts ? '' : URL.createObjectURL(file);
   const iframe = document.createElement('iframe');
   iframe.className = 'pdf-view-frame';
   iframe.title = file.name;
   iframe.src = `${import.meta.env.BASE_URL}pdfjs-viewer/viewer.html?file=${encodeURIComponent(blobUrl)}`;
-  const tab: ViewerTab = { file, blobUrl, iframe };
+  const tab: ViewerTab = {
+    file,
+    blobUrl,
+    iframe,
+    readParts,
+    fromDisk: Boolean(readParts),
+  };
 
   iframe.addEventListener('load', () => {
-    if (__DESKTOP__) installDesktopPrint(iframe);
+    if (__DESKTOP__) installDesktopPrint(tab);
     applyToolbarShown(iframe);
     const app = (iframe.contentWindow as ViewerWindow | null)
       ?.PDFViewerApplication;
@@ -403,6 +535,7 @@ function openFile(file: File) {
       // pages, print and close the tab.
       inApp: __DESKTOP__,
     });
+    void openInParts(tab);
   });
 
   tabs.push(tab);

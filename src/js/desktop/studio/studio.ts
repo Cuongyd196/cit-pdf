@@ -9,7 +9,11 @@ import { downloadFile } from '../../utils/helpers.js';
 import {
   VIEWER_KEYDOWN_EVENT,
   VIEWER_PAGES_EVENT,
+  fileBytes,
+  fileSize as openedFileSize,
+  readInParts,
   setCloseGuard,
+  type FileReading,
   whenViewerDocuments,
   type ViewerDocuments,
 } from '../../logic/viewer-document.js';
@@ -19,11 +23,17 @@ import {
 } from '../../logic/view-pdf-events.js';
 import { getBridge, type OpenedFile, type SaveMode } from '../bridge.js';
 import { confirmOverwrite, overwriteConfirmed } from '../confirm-overwrite.js';
-import { ds } from '../strings.js';
+import { ds, type DesktopStringKey } from '../strings.js';
+import {
+  EMBED_MESSAGE,
+  isEmbedMessage,
+  type EmbedMessage,
+} from '../../logic/embedded-editor.js';
 import {
   exportEmbedEditorPdf,
   startEmbedEditor,
 } from '../../logic/embed-editor.js';
+import { needsPassword } from '../../utils/pdf-encryption-check.js';
 import { EditHistory } from './history.js';
 import {
   STUDIO_TOOLS,
@@ -51,7 +61,19 @@ export interface StudioApi {
   /** The tool in the open drawer, or null. */
   shownTool(): string | null;
   isEditing(): boolean;
+  /** The tool whose editor is open over the document, or null. */
+  editingTool(): string | null;
   isBusy(): boolean;
+  /**
+   * The document on screen to read from, edits included, without loading a
+   * large file that has none. `version` changes when the content does.
+   */
+  view(): Promise<{
+    file: File;
+    version: object;
+    size: number;
+    open(): Promise<FileReading>;
+  } | null>;
   /** The tab on screen and its bytes as Studio has them, edits included. */
   current(): Promise<{ file: File; bytes: Uint8Array } | null>;
   /** One history step: `change` makes the new bytes from the current ones. */
@@ -130,7 +152,13 @@ function search(query: string): StudioTool[] {
 }
 
 /** Asked before a tab with unsaved changes closes. */
-function confirmDiscard(name: string): Promise<boolean> {
+function confirmDiscard(
+  name: string,
+  texts: { title: DesktopStringKey; body: DesktopStringKey } = {
+    title: 'studioDiscardTitle',
+    body: 'studioDiscardBody',
+  }
+): Promise<boolean> {
   document.getElementById('studio-confirm-discard')?.remove();
   return new Promise((resolve) => {
     const overlay = make(
@@ -144,17 +172,13 @@ function confirmDiscard(name: string): Promise<boolean> {
     );
     dialog.setAttribute('role', 'dialog');
     dialog.setAttribute('aria-modal', 'true');
-    const title = make(
-      'h2',
-      'text-lg font-bold text-white',
-      ds('studioDiscardTitle')
-    );
+    const title = make('h2', 'text-lg font-bold text-white', ds(texts.title));
     title.id = 'studio-confirm-discard-title';
     dialog.setAttribute('aria-labelledby', title.id);
     const body = make(
       'p',
       'mt-2 text-sm text-gray-300',
-      ds('studioDiscardBody', { name })
+      ds(texts.body, { name })
     );
     const actions = make('div', 'mt-6 flex justify-end gap-2');
     const stay = make(
@@ -193,6 +217,11 @@ function confirmDiscard(name: string): Promise<boolean> {
   });
 }
 
+const readingOf = (bytes: Uint8Array): FileReading => ({
+  size: bytes.length,
+  read: async (begin, end) => bytes.subarray(begin, end),
+});
+
 export async function initStudio(
   options: StudioOptions
 ): Promise<StudioApi | null> {
@@ -205,13 +234,18 @@ export async function initStudio(
   const histories = new Map<File, EditHistory>();
   let tool: StudioTool | null = null;
   let busy = false;
+  // Stops the work under way, for a tool that can be stopped.
+  let stopper: AbortController | null = null;
   let pendingSave: { file: File; bytes: Uint8Array } | null = null;
   let message: { text: string; error: boolean } | null = null;
   // The full editor, open over one document's viewer.
   let editing: {
     file: File;
+    tool: StudioTool;
     host: HTMLElement;
     registry: Awaited<ReturnType<typeof startEmbedEditor>>['registry'] | null;
+    /** The tool page's frame, for Edit text and Sign. */
+    frame: EditorFrame | null;
     drawerWasOpen: boolean;
   } | null = null;
 
@@ -220,7 +254,7 @@ export async function initStudio(
   const toolById = (id: string) => STUDIO_TOOLS.find((t) => t.id === id);
   const openTool = (next: StudioTool, preset?: StudioValues) => {
     if (next.opensEditor) {
-      void startEditing();
+      void startEditing(next);
       return;
     }
     // Its button again closes the drawer.
@@ -349,6 +383,7 @@ export async function initStudio(
             : 'studio-input'
       );
       input.type = field.kind;
+      if (field.kind === 'password') input.autocomplete = 'new-password';
       if (field.kind === 'file') input.accept = '.pdf,application/pdf';
       if (field.kind === 'number') {
         input.min = String(field.min);
@@ -433,7 +468,17 @@ export async function initStudio(
     const apply = make('button', 'studio-apply');
     apply.type = 'submit';
     apply.textContent = ds('studioApply');
-    form.append(note, apply);
+    const stop = make('button', 'studio-stop', ds('studioStop'));
+    stop.type = 'button';
+    stop.hidden = true;
+    stop.addEventListener('click', () => {
+      stopper?.abort();
+      // It may still be downloading the engine it needs.
+      void bridge!.cancelModuleDownloads?.();
+      message = { text: ds('studioStopping'), error: false };
+      render();
+    });
+    form.append(note, apply, stop);
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       const values: StudioValues = {};
@@ -456,37 +501,40 @@ export async function initStudio(
   }
 
   function pick(next: StudioTool): void {
-    if (next.opensEditor) void startEditing();
+    if (next.opensEditor) void startEditing(next);
     else showTool(next);
   }
 
   async function historyFor(file: File): Promise<EditHistory> {
     const known = histories.get(file);
     if (known) return known;
-    const buffer = await file.arrayBuffer();
+    const bytes = await fileBytes(file);
     const made = histories.get(file);
     if (made) return made;
-    const history = new EditHistory(new Uint8Array(buffer));
+    const history = new EditHistory(bytes);
     histories.set(file, history);
     return history;
   }
 
   /**
-   * Opens the full editor over the document on screen, on its current
-   * version. "Done" makes what was edited one step of the history.
+   * Opens an editor over the document on screen, on its current version:
+   * the full editor (EmbedPDF) for Edit & mark up, the text editor for Edit
+   * text. "Done" makes what was edited one step of the history; the page
+   * stays where it was.
    */
-  async function startEditing(): Promise<void> {
+  async function startEditing(which: StudioTool): Promise<void> {
     const file = docs.active();
     const container = document.getElementById('pdf-viewer-container');
     if (!file || !container || busy || editing) return;
     const history = await historyFor(file);
+    const startPage = docs.currentPage();
 
     const host = make('div', 'studio-edit');
     const bar = make('div', 'studio-edit-bar');
     const title = make('div', 'studio-edit-title');
     title.append(
-      icon('pencil-simple-line'),
-      make('span', 'font-semibold text-white', ds('studioEdit')),
+      icon(which.icon),
+      make('span', 'font-semibold text-white', ds(which.name)),
       make('span', 'studio-edit-hint', ds('studioEditDoneHint'))
     );
     const note = make('span', 'studio-edit-note');
@@ -499,20 +547,43 @@ export async function initStudio(
     done.addEventListener('click', () => void finishEditing(true));
     bar.append(title, note, cancel, done);
     const area = make('div', 'studio-edit-body');
-    area.append(make('p', 'studio-edit-loading', ds('studioEditLoading')));
+    const loading = make('p', 'studio-edit-loading', ds('studioEditLoading'));
+    area.append(loading);
     host.append(bar, area);
     container.append(host);
 
     editing = {
       file,
+      tool: which,
       host,
       registry: null,
+      frame: null,
       drawerWasOpen: !drawer!.hidden,
     };
     setOpen(false);
     // Until "Done", leaving or closing the tab asks first.
     docs.setDirty(file, true);
     render();
+
+    if (typeof which.opensEditor === 'object') {
+      const session = editing;
+      session.frame = openEditorFrame(area, {
+        page: which.opensEditor.page,
+        bytes: history.current,
+        name: file.name,
+        startPage,
+        onOpened: () => loading.remove(),
+        onFailed: () => {
+          note.textContent = ds('studioFailed');
+        },
+        // Ctrl+S inside the editor: as Done.
+        onSavedUnasked: (bytes, changed) =>
+          void takeEdits(session, bytes, changed),
+      });
+      render();
+      return;
+    }
+
     try {
       const started = await startEmbedEditor(area, {
         fileName: file.name,
@@ -549,15 +620,49 @@ export async function initStudio(
   async function finishEditing(keep: boolean): Promise<void> {
     const session = editing;
     if (!session || busy) return;
+    const note = session.host.querySelector('.studio-edit-note');
+
+    if (session.frame) {
+      const frame = session.frame;
+      if (!keep) {
+        const changed = await frame.isDirty();
+        if (editing !== session) return;
+        if (
+          changed &&
+          !(await confirmDiscard(session.file.name, {
+            title: 'studioEditDiscardTitle',
+            body: 'studioEditDiscardBody',
+          }))
+        ) {
+          return;
+        }
+        closeEditing(session);
+        return;
+      }
+      busy = true;
+      render();
+      if (note) note.textContent = ds('studioApplying');
+      try {
+        const result = await frame.save();
+        busy = false;
+        await takeEdits(session, result.bytes, result.changed);
+      } catch (e) {
+        console.error('[Studio] Could not take the edits from the frame:', e);
+        if (note) note.textContent = ds('studioFailed');
+        busy = false;
+        render();
+      }
+      return;
+    }
+
     const history = histories.get(session.file);
     if (keep && session.registry && history) {
       busy = true;
       render();
-      const note = session.host.querySelector('.studio-edit-note');
       if (note) note.textContent = ds('studioApplying');
       try {
         const bytes = await exportEmbedEditorPdf(session.registry);
-        history.push(ds('studioEdit'), bytes);
+        history.push(ds(session.tool.name), bytes);
         editing = null;
         session.host.remove();
         await show(session.file, bytes);
@@ -570,11 +675,45 @@ export async function initStudio(
       } finally {
         busy = false;
       }
+      if (session.drawerWasOpen) setOpen(true);
+      render();
     } else {
-      editing = null;
-      session.host.remove();
-      docs.setDirty(session.file, history?.dirty ?? false);
+      closeEditing(session);
     }
+  }
+
+  /** Makes the editor's bytes a step of the history, then leaves it. */
+  async function takeEdits(
+    session: NonNullable<typeof editing>,
+    bytes: Uint8Array,
+    changed: boolean
+  ): Promise<void> {
+    if (editing !== session) return;
+    const history = histories.get(session.file);
+    if (!changed || !history) {
+      closeEditing(session);
+      return;
+    }
+    busy = true;
+    try {
+      history.push(ds(session.tool.name), bytes);
+      editing = null;
+      session.frame?.dispose();
+      session.host.remove();
+      await show(session.file, bytes);
+    } finally {
+      busy = false;
+    }
+    if (session.drawerWasOpen) setOpen(true);
+    render();
+  }
+
+  /** Leaves the editor without keeping anything. */
+  function closeEditing(session: NonNullable<typeof editing>): void {
+    if (editing === session) editing = null;
+    session.frame?.dispose();
+    session.host.remove();
+    docs.setDirty(session.file, histories.get(session.file)?.dirty ?? false);
     if (session.drawerWasOpen) setOpen(true);
     render();
   }
@@ -582,6 +721,18 @@ export async function initStudio(
   async function show(file: File, bytes: Uint8Array): Promise<void> {
     await docs.show(file, bytes);
     docs.setDirty(file, histories.get(file)?.dirty ?? false);
+  }
+
+  // Whether a version of a document opens only with a password.
+  const locked = new WeakMap<Uint8Array, Promise<boolean>>();
+  function isLocked(history: EditHistory): Promise<boolean> {
+    const bytes = history.current;
+    let answer = locked.get(bytes);
+    if (!answer) {
+      answer = needsPassword(bytes);
+      locked.set(bytes, answer);
+    }
+    return answer;
   }
 
   async function applyTool(
@@ -593,17 +744,27 @@ export async function initStudio(
     if (!file || busy) return;
     busy = true;
     message = null;
+    const stopping = which.canStop ? new AbortController() : null;
+    stopper = stopping;
     render();
     try {
       const history = await historyFor(file);
+      if (!which.takesLocked && (await isLocked(history))) {
+        throw new StudioInputError(ds('studioLocked'));
+      }
       const result = await which.apply(history.current, values, {
         files,
         fileName: file.name,
+        signal: stopping?.signal,
         progress: (text) => {
+          if (stopping?.signal.aborted) return;
           message = { text, error: false };
           render();
         },
       });
+      stopping?.signal.throwIfAborted();
+      // Its tab was closed meanwhile: nowhere to show the result.
+      if (histories.get(file) !== history) return;
       if (which.makesFile) {
         await saveNewFile(
           result.bytes,
@@ -627,12 +788,22 @@ export async function initStudio(
         error: false,
       };
     } catch (e) {
+      if (stopping?.signal.aborted) {
+        message = { text: ds('studioStopped'), error: false };
+        return;
+      }
       if (!(e instanceof StudioInputError)) console.error('[Studio]', e);
       message = {
-        text: e instanceof StudioInputError ? e.message : ds('studioFailed'),
+        text:
+          e instanceof StudioInputError ||
+          // The user said no to the download: say that, not that it failed.
+          (e instanceof Error && e.message === ds('moduleCancelled'))
+            ? e.message
+            : ds('studioFailed'),
         error: true,
       };
     } finally {
+      stopper = null;
       busy = false;
       render();
     }
@@ -752,7 +923,7 @@ export async function initStudio(
     // Always there for a document, so the row does not jump on a first change.
     cluster.classList.toggle('hidden', !file);
     const pages = file ? docs.pageCount(file) : null;
-    const size = history?.current.length ?? file?.size ?? 0;
+    const size = history?.current.length ?? (file ? openedFileSize(file) : 0);
     // The size is the first thing to go on a narrow window.
     info.replaceChildren(
       ...(pages === null
@@ -782,6 +953,11 @@ export async function initStudio(
       apply.disabled = busy || !file;
       apply.textContent = ds(busy ? 'studioApplying' : 'studioApply');
     }
+    const stop = body.querySelector<HTMLButtonElement>('.studio-stop');
+    if (stop) {
+      stop.hidden = !stopper;
+      stop.disabled = Boolean(stopper?.signal.aborted);
+    }
     const note = body.querySelector<HTMLElement>('.studio-message');
     if (note) {
       const text = message?.text ?? '';
@@ -806,6 +982,7 @@ export async function initStudio(
     if (pendingSave && !files.includes(pendingSave.file)) pendingSave = null;
     if (editing && !files.includes(editing.file)) {
       // Its tab was closed (the user chose to discard).
+      editing.frame?.dispose();
       editing.host.remove();
       editing = null;
     } else if (editing && docs.active() !== editing.file) {
@@ -869,7 +1046,23 @@ export async function initStudio(
     closeDrawer: () => setOpen(false),
     shownTool: () => (drawer.hidden ? null : (tool?.id ?? null)),
     isEditing: () => Boolean(editing),
+    editingTool: () => editing?.tool.id ?? null,
     isBusy: () => busy,
+    async view() {
+      const file = docs.active();
+      if (!file) return null;
+      const read = histories.has(file) ? null : readInParts(file);
+      if (read) {
+        return { file, version: file, size: openedFileSize(file), open: read };
+      }
+      const bytes = (await historyFor(file)).current;
+      return {
+        file,
+        version: bytes,
+        size: bytes.length,
+        open: async () => readingOf(bytes),
+      };
+    },
     async current() {
       const file = docs.active();
       if (!file) return null;
@@ -885,6 +1078,9 @@ export async function initStudio(
       render();
       try {
         const history = await historyFor(file);
+        if (await isLocked(history)) {
+          throw new StudioInputError(ds('studioLocked'));
+        }
         const bytes = await change(history.current);
         history.push(label, bytes);
         await show(file, bytes);
@@ -900,6 +1096,155 @@ export async function initStudio(
     saveNewFile,
     onChange(listener) {
       listeners.push(listener);
+    },
+  };
+}
+
+/** A tool page open in a frame over the document (Edit text, Sign). */
+interface EditorFrame {
+  /** Asks the editor for the document with its edits. */
+  save(): Promise<{ bytes: Uint8Array; changed: boolean }>;
+  isDirty(): Promise<boolean>;
+  dispose(): void;
+}
+
+/**
+ * Loads a tool page in embedded mode in `area` and hands it the
+ * document (see embedded-editor.ts for the messages).
+ */
+function openEditorFrame(
+  area: HTMLElement,
+  options: {
+    /** The tool page's file name. */
+    page: string;
+    bytes: Uint8Array;
+    name: string;
+    /** Page of the document (1-based) to open on. */
+    startPage: number;
+    onOpened(): void;
+    onFailed(): void;
+    onSavedUnasked(bytes: Uint8Array, changed: boolean): void;
+  }
+): EditorFrame {
+  const frame = document.createElement('iframe');
+  frame.className = 'studio-edit-frame';
+  frame.title = options.name;
+  frame.src = `${import.meta.env.BASE_URL}${options.page}?embed=1`;
+  // Shown once the document is open; "Opening the editor…" until then.
+  // Not visibility: a hidden frame may never draw, and an editor can wait
+  // for its first page.
+  frame.style.opacity = '0';
+  area.append(frame);
+
+  let saving: {
+    resolve(result: { bytes: Uint8Array; changed: boolean }): void;
+    reject(error: Error): void;
+  } | null = null;
+  let asking: ((changed: boolean) => void) | null = null;
+  let opened = false;
+  let failed = false;
+
+  const post = (message: EmbedMessage, transfer: Transferable[] = []) =>
+    frame.contentWindow?.postMessage(message, window.location.origin, transfer);
+
+  const onMessage = (event: MessageEvent) => {
+    if (event.source !== frame.contentWindow) return;
+    if (event.origin !== window.location.origin) return;
+    const message = event.data;
+    if (!isEmbedMessage(message)) return;
+    switch (message.kind) {
+      case 'ready': {
+        const copy = options.bytes.slice();
+        post(
+          {
+            type: EMBED_MESSAGE,
+            kind: 'open',
+            bytes: copy.buffer,
+            name: options.name,
+            page: options.startPage,
+          },
+          [copy.buffer]
+        );
+        break;
+      }
+      case 'opened':
+        opened = true;
+        frame.style.opacity = '';
+        options.onOpened();
+        frame.contentWindow?.focus();
+        break;
+      case 'failed':
+        if (saving) {
+          saving.reject(new Error('The editor could not save'));
+          saving = null;
+          break;
+        }
+        failed = true;
+        frame.style.opacity = '';
+        options.onFailed();
+        break;
+      case 'saved': {
+        const result = {
+          bytes: new Uint8Array(message.bytes),
+          changed: message.changed,
+        };
+        if (saving) {
+          saving.resolve(result);
+          saving = null;
+        } else options.onSavedUnasked(result.bytes, result.changed);
+        break;
+      }
+      case 'dirty':
+        asking?.(message.changed);
+        asking = null;
+        break;
+    }
+  };
+  window.addEventListener('message', onMessage);
+
+  return {
+    save() {
+      if (!opened || failed) {
+        return Promise.resolve({ bytes: options.bytes, changed: false });
+      }
+      return new Promise((resolve, reject) => {
+        const timer = window.setTimeout(() => {
+          saving = null;
+          reject(new Error('The editor did not answer'));
+        }, 120000);
+        saving = {
+          resolve: (result) => {
+            window.clearTimeout(timer);
+            resolve(result);
+          },
+          reject: (error) => {
+            window.clearTimeout(timer);
+            reject(error);
+          },
+        };
+        post({ type: EMBED_MESSAGE, kind: 'save' });
+      });
+    },
+    isDirty() {
+      if (!opened || failed) return Promise.resolve(false);
+      return new Promise((resolve) => {
+        const timer = window.setTimeout(() => {
+          asking = null;
+          // No answer: assume there is something to lose.
+          resolve(true);
+        }, 5000);
+        asking = (changed) => {
+          window.clearTimeout(timer);
+          resolve(changed);
+        };
+        post({ type: EMBED_MESSAGE, kind: 'dirty?' });
+      });
+    },
+    dispose() {
+      window.removeEventListener('message', onMessage);
+      saving?.reject(new Error('Closed'));
+      saving = null;
+      frame.remove();
     },
   };
 }

@@ -335,14 +335,14 @@
                     data-i18n="tools:scannerEffect.noise"
                     >Noise</span
                   >
-                  <span id="noise-value" class="text-gray-400">10</span>
+                  <span id="noise-value" class="text-gray-400">0</span>
                 </div>
                 <input
                   type="range"
                   id="setting-noise"
                   min="0"
                   max="50"
-                  value="10"
+                  value="0"
                   class="w-full accent-indigo-500"
                 />
               </div>
@@ -374,15 +374,15 @@
                     >Resolution</span
                   >
                   <span id="resolution-value" class="text-gray-400"
-                    >150 DPI</span
+                    >300 DPI</span
                   >
                 </div>
                 <input
                   type="range"
                   id="setting-resolution"
                   min="72"
-                  max="300"
-                  value="150"
+                  max="600"
+                  value="300"
                   class="w-full accent-indigo-500"
                 />
               </div>
@@ -584,10 +584,10 @@
             <i data-lucide="plus" class="faq-d-icon"></i>
           </summary>
           <p class="faq-d-a">
-            The preview renders the first page at screen resolution and ignores
-            the Resolution slider, so noise and blur can look slightly stronger
-            or weaker in the final output, and it can't show the per-page
-            rotation variance. The other settings match what you'll get.
+            The preview renders the first page at screen resolution, so noise
+            and blur can look slightly stronger or weaker in the final output,
+            and it can't show the per-page rotation variance. The other settings
+            match what you'll get.
           </p>
         </details>
         <details class="faq-d">

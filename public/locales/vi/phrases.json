@@ -2198,5 +2198,10 @@
   "Saved list is full": "Danh sách đã lưu đã đầy",
   "Delete a saved signature or stamp image to keep a new one.": "Hãy xóa bớt một ảnh chữ ký hoặc con dấu đã lưu để lưu ảnh mới.",
   "e.g., 3,1,4,2": "VD: 3,1,4,2",
-  "e.g., 2, 4-6, 9": "VD: 2, 4-6, 9"
+  "e.g., 2, 4-6, 9": "VD: 2, 4-6, 9",
+  "Original ({0} DPI)": "Như gốc ({0} DPI)",
+  "Original Kept": "Giữ nguyên tệp gốc",
+  "This file ({0}) could not be made any smaller, so nothing was saved. Drawings and black-and-white scans are often as small as they get.": "Tệp này ({0}) không nén nhỏ hơn được nữa nên không lưu tệp mới. Bản vẽ và bản quét đen trắng thường đã gọn sẵn, khó nén thêm.",
+  "None of these files could be made any smaller, so nothing was saved. Drawings and black-and-white scans are often as small as they get.": "Không tệp nào nén nhỏ hơn được nữa nên không lưu tệp mới. Bản vẽ và bản quét đen trắng thường đã gọn sẵn, khó nén thêm.",
+  "Compressed {0} PDF(s). Total size reduced from {1} to {2} (Saved {3}%). Files kept as they were: {4}.": "Đã nén {0} PDF. Tổng dung lượng giảm từ {1} xuống {2} (tiết kiệm {3}%). Số tệp giữ nguyên vì không nén thêm được: {4}."
 }

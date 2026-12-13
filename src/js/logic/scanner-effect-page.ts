@@ -7,6 +7,7 @@ import {
 } from '../utils/helpers.js';
 import { createIcons, icons } from 'lucide';
 import { PDFDocument } from 'pdf-lib';
+import { originalDpi } from '../utils/page-dpi.js';
 import { applyScannerEffect } from '../utils/image-effects.js';
 import * as pdfjsLib from 'pdfjs-dist';
 import type { ScanSettings } from '../types/scanner-effect-type.js';
@@ -18,6 +19,12 @@ let files: File[] = [];
 let cachedBaselineData: ImageData | null = null;
 let cachedBaselineWidth = 0;
 let cachedBaselineHeight = 0;
+/** Pixels per point of the preview. */
+let previewScale = 1;
+/** Counts preview renders, so a slow one does not replace a newer one. */
+let previewRun = 0;
+/** Until the slider is moved, every page keeps its own resolution. */
+let keepOriginalResolution = true;
 let pdfjsDoc: pdfjsLib.PDFDocumentProxy | null = null;
 
 function getSettings(): ScanSettings {
@@ -50,7 +57,7 @@ function getSettings(): ScanSettings {
     ),
     noise: parseInt(
       (document.getElementById('setting-noise') as HTMLInputElement)?.value ??
-        '10'
+        '0'
     ),
     yellowish: parseInt(
       (document.getElementById('setting-yellowish') as HTMLInputElement)
@@ -58,7 +65,7 @@ function getSettings(): ScanSettings {
     ),
     resolution: parseInt(
       (document.getElementById('setting-resolution') as HTMLInputElement)
-        ?.value ?? '150'
+        ?.value ?? '300'
     ),
   };
 }
@@ -80,24 +87,56 @@ function updatePreview(): void {
     cachedBaselineHeight
   );
 
-  applyEffects(baselineCopy, previewCanvas, settings, settings.rotate);
+  applyEffects(
+    baselineCopy,
+    previewCanvas,
+    settings,
+    settings.rotate,
+    previewScale
+  );
+}
+
+/** Puts the slider back to the resolution the first page has in the file. */
+async function showOriginalResolution(): Promise<void> {
+  keepOriginalResolution = true;
+  const slider = document.getElementById(
+    'setting-resolution'
+  ) as HTMLInputElement;
+  const label = document.getElementById('resolution-value');
+  const doc = pdfjsDoc;
+  if (!doc) return;
+  const dpi = await originalDpi(await doc.getPage(1));
+  if (doc !== pdfjsDoc || !keepOriginalResolution) return;
+  if (slider) slider.value = String(dpi);
+  if (label) label.textContent = `Original (${dpi} DPI)`;
 }
 
 async function renderPreview(): Promise<void> {
   if (!pdfjsDoc) return;
+  const run = ++previewRun;
 
   const page = await pdfjsDoc.getPage(1);
-  const viewport = page.getViewport({ scale: 1.0 });
+  const pageWidth = page.getViewport({ scale: 1 }).width;
+  // One canvas pixel per screen pixel, unless the output will have fewer.
+  const box = document.getElementById('preview-canvas')?.parentElement;
+  const shownWidth = (box?.clientWidth || 800) * (window.devicePixelRatio || 1);
+  const scale = Math.min(
+    Math.max(1, shownWidth / pageWidth),
+    getSettings().resolution / 72
+  );
+  const viewport = page.getViewport({ scale });
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d')!;
   canvas.width = viewport.width;
   canvas.height = viewport.height;
 
   await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+  if (run !== previewRun || !pdfjsDoc) return;
 
   cachedBaselineData = ctx.getImageData(0, 0, canvas.width, canvas.height);
   cachedBaselineWidth = canvas.width;
   cachedBaselineHeight = canvas.height;
+  previewScale = scale;
 
   updatePreview();
 }
@@ -185,12 +224,15 @@ async function processAllPages(): Promise<void> {
     const pdfBytes = (await readFileAsArrayBuffer(files[0])) as ArrayBuffer;
     const doc = await getPDFDocument({ data: pdfBytes }).promise;
     const newPdfDoc = await PDFDocument.create();
-    const dpiScale = settings.resolution / 72;
 
     for (let i = 1; i <= doc.numPages; i++) {
       showLoader(`Processing page ${i} of ${doc.numPages}...`);
 
       const page = await doc.getPage(i);
+      const dpiScale =
+        (keepOriginalResolution
+          ? await originalDpi(page)
+          : settings.resolution) / 72;
       const viewport = page.getViewport({ scale: dpiScale });
       const renderCanvas = document.createElement('canvas');
       const renderCtx = renderCanvas.getContext('2d')!;
@@ -231,21 +273,21 @@ async function processAllPages(): Promise<void> {
       );
 
       const jpegBlob = await new Promise<Blob | null>((resolve) =>
-        outputCanvas.toBlob(resolve, 'image/jpeg', 0.85)
+        outputCanvas.toBlob(resolve, 'image/jpeg', 0.92)
       );
 
       if (jpegBlob) {
         const jpegBytes = await jpegBlob.arrayBuffer();
         const jpegImage = await newPdfDoc.embedJpg(jpegBytes);
-        const newPage = newPdfDoc.addPage([
-          outputCanvas.width,
-          outputCanvas.height,
-        ]);
+        // Back to points, so the page keeps its paper size.
+        const width = outputCanvas.width / dpiScale;
+        const height = outputCanvas.height / dpiScale;
+        const newPage = newPdfDoc.addPage([width, height]);
         newPage.drawImage(jpegImage, {
           x: 0,
           y: 0,
-          width: outputCanvas.width,
-          height: outputCanvas.height,
+          width,
+          height,
         });
       }
     }
@@ -314,7 +356,7 @@ const sliderDefaults: {
     id: 'setting-noise',
     display: 'noise-value',
     suffix: '',
-    defaultValue: '10',
+    defaultValue: '0',
   },
   {
     id: 'setting-yellowish',
@@ -326,7 +368,7 @@ const sliderDefaults: {
     id: 'setting-resolution',
     display: 'resolution-value',
     suffix: ' DPI',
-    defaultValue: '150',
+    defaultValue: '300',
   },
 ];
 
@@ -345,7 +387,7 @@ function resetSettings(): void {
   if (grayscale) grayscale.checked = false;
   if (border) border.checked = false;
 
-  updatePreview();
+  void showOriginalResolution().then(renderPreview).catch(console.error);
 }
 
 function setupSettingsListeners(): void {
@@ -355,10 +397,17 @@ function setupSettingsListeners(): void {
     if (slider && label) {
       slider.addEventListener('input', () => {
         label.textContent = slider.value + suffix;
-        if (id !== 'setting-resolution') {
+        if (id === 'setting-resolution') {
+          keepOriginalResolution = false;
+        } else {
           updatePreview();
         }
       });
+      if (id === 'setting-resolution') {
+        slider.addEventListener('change', () => {
+          void renderPreview().catch(console.error);
+        });
+      }
     }
   });
 
@@ -406,6 +455,7 @@ document.addEventListener('DOMContentLoaded', () => {
       files = [result.file];
       updateUI();
       pdfjsDoc = result.pdf;
+      await showOriginalResolution();
       await renderPreview();
     } catch (e) {
       console.error(e);

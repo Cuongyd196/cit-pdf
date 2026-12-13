@@ -122,9 +122,9 @@ dialog {
   color: var(--cit-muted);
 }
 
-/* Read-only viewer: these duplicate app features or lead nowhere here. */
-#editorModeButtons,
-#editorModeSeparator,
+/* Read-only viewer: these duplicate app features or lead nowhere here.
+   The sign page (.cit-signing) is there for its editors. */
+:root:not(.cit-signing) :is(#editorModeButtons, #editorModeSeparator),
 #secondaryOpenFile,
 #viewBookmark,
 #viewBookmarkSeparator,
@@ -279,6 +279,42 @@ dialog {
 
 #sidebarContainer {
   border-right: 1px solid var(--cit-border);
+}
+
+@media screen {
+  .cit-in-app {
+    --body-bg-color: light-dark(#dce1e6, #191d22);
+    --cit-surface: light-dark(#ffffff, #272c32);
+    --cit-surface-2: light-dark(#f3f4f6, #1f2328);
+    --cit-border: light-dark(#d7dce1, #424952);
+  }
+
+  .cit-in-app #viewerContainer:not(:fullscreen) .page .canvasWrapper {
+    box-shadow: 0 1px 5px rgb(0 0 0 / 0.24);
+  }
+
+  .cit-in-app #thumbnailView .thumbnail {
+    position: relative;
+    border-width: 2px;
+    margin-block-end: 26px;
+  }
+
+  .cit-in-app .thumbnail::after {
+    content: attr(data-page-number);
+    position: absolute;
+    inset: auto 0 -20px;
+    text-align: center;
+    font:
+      500 12px/18px 'Inter',
+      system-ui,
+      sans-serif;
+    color: var(--cit-muted);
+  }
+
+  .cit-in-app .thumbnail.selected::after {
+    color: var(--cit-accent);
+    font-weight: 700;
+  }
 }
 
 .doorHanger,

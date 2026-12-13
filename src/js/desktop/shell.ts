@@ -22,10 +22,17 @@ import { initToolWorkspace } from './workspace.js';
 import {
   VIEWER_SELECT_EVENT,
   VIEWER_TABS_EVENT,
+  VIEWER_TAB_MENU_EVENT,
   type ViewerSelectDetail,
+  type ViewerTabMenuDetail,
   type ViewerTabsDetail,
 } from '../logic/view-pdf-events.js';
-import { whenViewerDocuments } from '../logic/viewer-document.js';
+import {
+  LARGE_FILE_BYTES,
+  setFileSource,
+  whenViewerDocuments,
+  type FileSource,
+} from '../logic/viewer-document.js';
 import { FIND_TOOL_EVENT } from './studio/commands.js';
 
 interface ShellOptions {
@@ -633,21 +640,61 @@ function acceptsPdf(input: HTMLInputElement): boolean {
   return !accept || accept.includes('pdf');
 }
 
+const READ_BYTES = 8 * 1024 * 1024;
+
+/** A large file for the viewer, read in parts; null to load it whole. */
+async function largeFileSource(file: OpenedFile): Promise<FileSource | null> {
+  const bridge = getBridge();
+  if (!document.getElementById('pdf-viewer-container')) return null;
+  const { statOpenedFile, readOpenedRange } = bridge ?? {};
+  if (!bridge || !statOpenedFile || !readOpenedRange) return null;
+  const { size } = await statOpenedFile(file.path);
+  if (size < LARGE_FILE_BYTES) return null;
+  return {
+    path: file.path,
+    size,
+    open: async () => {
+      const now = await statOpenedFile(file.path);
+      return {
+        size: now.size,
+        read: (begin, end) =>
+          readOpenedRange(file.path, begin, end, now.mtimeMs),
+      };
+    },
+    // In pieces: whole, it would be copied several times on the way.
+    readAll: async () => {
+      const now = await statOpenedFile(file.path);
+      const bytes = new Uint8Array(now.size);
+      for (let at = 0; at < bytes.length; at += READ_BYTES) {
+        const end = Math.min(at + READ_BYTES, bytes.length);
+        bytes.set(await readOpenedRange(file.path, at, end, now.mtimeMs), at);
+      }
+      return bytes;
+    },
+  };
+}
+
 async function injectFile(file: OpenedFile, quiet = false): Promise<boolean> {
   const bridge = getBridge();
   const input = getFileInput();
   if (!bridge || !input || !acceptsPdf(input)) return false;
   try {
-    const bytes = await bridge.readOpenedFile(file.path);
+    const source = await largeFileSource(file);
+    const bytes = source ? null : await bridge.readOpenedFile(file.path);
     const transfer = new DataTransfer();
     transfer.items.add(
-      new File([bytes as BlobPart], file.name, { type: 'application/pdf' })
+      new File(bytes ? [bytes as BlobPart] : [], file.name, {
+        type: 'application/pdf',
+      })
     );
     input.files = transfer.files;
     // The page reads the file back from the input, so that is the object
     // to remember the path for.
-    if (input.files?.[0])
-      fileOrigins.set(input.files[0], Promise.resolve(file));
+    const added = input.files?.[0];
+    if (added) {
+      fileOrigins.set(added, Promise.resolve(file));
+      if (source) setFileSource(added, source);
+    }
     injecting = true;
     try {
       input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -745,6 +792,63 @@ function showOpenFilePicker(
   rewriteLinks();
 }
 
+interface TabMenuItem {
+  label: string;
+  icon: string;
+  disabled?: boolean;
+  run(): void;
+}
+
+function showTabMenu(x: number, y: number, items: TabMenuItem[]): void {
+  document.getElementById('desktop-tab-menu')?.remove();
+  const menu = el('div', 'desktop-tab-menu');
+  menu.id = 'desktop-tab-menu';
+  menu.setAttribute('role', 'menu');
+  menu.dataset.noTranslate = '';
+
+  const listening = new AbortController();
+  const close = () => {
+    listening.abort();
+    menu.remove();
+  };
+  for (const item of items) {
+    const button = el('button', 'desktop-tab-menu-item');
+    button.type = 'button';
+    button.setAttribute('role', 'menuitem');
+    button.disabled = Boolean(item.disabled);
+    button.append(iconEl(`ph-${item.icon}`, ''), el('span', '', item.label));
+    button.addEventListener('click', () => {
+      close();
+      item.run();
+    });
+    menu.append(button);
+  }
+  document.body.append(menu);
+  const { width, height } = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - width - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - height - 4))}px`;
+  menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+
+  const { signal } = listening;
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (!menu.contains(e.target as Node)) close();
+    },
+    { capture: true, signal }
+  );
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key === 'Escape') close();
+    },
+    { capture: true, signal }
+  );
+  // A click on the document lands in the viewer's frame, not on this page.
+  window.addEventListener('blur', close, { signal });
+  window.addEventListener('resize', close, { signal });
+}
+
 function initOpenedFiles(
   tools: ShellTool[],
   currentTool: ShellTool | undefined,
@@ -815,6 +919,37 @@ function initOpenedFiles(
       // The list shows again once the last tab is closed.
       if (files.length === 0) void renderRecentFiles();
     });
+  });
+
+  document.addEventListener(VIEWER_TAB_MENU_EVENT, (event) => {
+    const tab = (event as CustomEvent<ViewerTabMenuDetail>).detail;
+    const moveOut = async () => {
+      const file = await fileOrigins.get(tab.file);
+      if (!file) {
+        window.alert(ds('tabNotOnDisk'));
+        return;
+      }
+      if (!(await tab.mayLeave())) return;
+      // The window opens first: if it cannot, the tab is still here.
+      if (await bridge.openInNewWindow(file.path)) tab.close();
+    };
+    showTabMenu(tab.x, tab.y, [
+      {
+        label: ds('tabNewWindow'),
+        icon: 'arrow-square-out',
+        // On its own in this window, it already has one to itself.
+        disabled: !tab.hasOthers,
+        run: () => void moveOut(),
+      },
+      {
+        label: ds('tabClose'),
+        icon: 'x',
+        run: () =>
+          void tab.mayLeave().then((leave) => {
+            if (leave) tab.close();
+          }),
+      },
+    ]);
   });
 
   // Shows a file in the viewer: its tab if it has one, else a new tab.

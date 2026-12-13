@@ -149,12 +149,14 @@ async function invertColors() {
       );
 
       const image = await newPdfDoc.embedPng(pngImageBytes);
-      const newPage = newPdfDoc.addPage([image.width, image.height]);
+      // In points, so the page keeps its paper size.
+      const { width, height } = page.getViewport({ scale: 1 });
+      const newPage = newPdfDoc.addPage([width, height]);
       newPage.drawImage(image, {
         x: 0,
         y: 0,
-        width: image.width,
-        height: image.height,
+        width,
+        height,
       });
     }
     const newPdfBytes = await newPdfDoc.save();

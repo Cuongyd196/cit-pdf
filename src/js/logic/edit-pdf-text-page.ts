@@ -10,6 +10,12 @@ import {
 } from '../utils/font-loader.js';
 import { setupFormatDock, setupFindSheet } from './edit-pdf-text-dock';
 import type { SpaceReference } from '../utils/restore-spaces.js';
+import {
+  EMBED_MESSAGE,
+  isEmbedMessage,
+  isEmbeddedEditor,
+  type EmbedMessage,
+} from './embedded-editor.js';
 
 interface DocDescription {
   meta: { name: string; size: number; source?: string } | null;
@@ -282,6 +288,11 @@ interface EditorAppModule {
   getZoom: () => number;
   getDocDescription: () => DocDescription;
   setOnSaved: (fn: ((kb: number, fileName: string) => void) | null) => void;
+  setSaveHandler: (
+    fn: ((bytes: Uint8Array, fileName: string) => void) | null
+  ) => void;
+  isDirty: () => boolean;
+  showPage: (pageIndex: number) => void;
   endEdit: (commit: boolean) => void;
   saveFile: () => Promise<void>;
   setSpaceReference: (
@@ -612,14 +623,15 @@ async function attachSpaceReference(app: EditorAppModule, file: File) {
   }
 }
 
-async function launchEditor(file: File) {
-  if (launching) return;
+async function launchEditor(file: File, startPage = 1): Promise<boolean> {
+  if (launching) return false;
   launching = true;
+  let ok = false;
   showLoader('Loading PDF Text Editor...');
   try {
     hideLoader();
     const decrypted = await batchDecryptIfNeeded([file]);
-    if (decrypted.length === 0) return;
+    if (decrypted.length === 0) return false;
     showLoader('Loading PDF Text Editor...');
     document.getElementById('uploader')?.classList.add('hidden');
     document.getElementById('tool-landing')?.classList.add('hidden');
@@ -631,6 +643,24 @@ async function launchEditor(file: File) {
           PdfEngine: { fallbackFonts: Map<string, Uint8Array> };
         };
       setupFallbackFonts(appModule, PdfEngine.fallbackFonts);
+      if (embedded) {
+        appModule.setSaveHandler((bytes) => {
+          // The viewer had the document before; nothing changed means
+          // nothing to add to its history.
+          const copy = bytes.slice();
+          postToViewer(
+            {
+              type: EMBED_MESSAGE,
+              kind: 'saved',
+              bytes: copy.buffer,
+              changed: savedChanges || pendingChange,
+            },
+            [copy.buffer]
+          );
+          savedChanges = false;
+          pendingChange = false;
+        });
+      }
       appModule.setOnSaved((kb) => {
         showAlert(
           t('common.success'),
@@ -652,16 +682,60 @@ async function launchEditor(file: File) {
       throw new Error('WASM engine failed to initialize');
     }
     await appModule.openFile(decrypted[0]);
+    if (startPage > 1) appModule.showPage(startPage - 1);
     void attachSpaceReference(appModule, decrypted[0]);
+    ok = true;
     if (window.matchMedia('(max-width: 768px)').matches) fitMobileWidth();
   } catch (error) {
     console.error('Error loading PDF Text Editor:', error);
     showAlert(t('common.error'), t('tools:editPdfText.failedToLoad'));
-    closeEditor();
+    if (!embedded) closeEditor();
   } finally {
     hideLoader();
     launching = false;
   }
+  return ok;
+}
+
+// ---- Embedded in the desktop viewer (see embedded-editor.ts)
+
+const embedded = isEmbeddedEditor();
+// Set when a save handed bytes back without the editor's own dirty flag
+// (it is cleared by the save); a later save still reports the change.
+let savedChanges = false;
+let pendingChange = false;
+
+function postToViewer(message: EmbedMessage, transfer: Transferable[] = []) {
+  window.parent.postMessage(message, window.location.origin, transfer);
+}
+
+function setupEmbedded() {
+  document.documentElement.classList.add('cit-embedded-editor');
+  window.addEventListener('message', (event) => {
+    if (event.source !== window.parent) return;
+    if (event.origin !== window.location.origin) return;
+    const message = event.data;
+    if (!isEmbedMessage(message)) return;
+    if (message.kind === 'open') {
+      const file = new File([message.bytes], message.name, {
+        type: 'application/pdf',
+      });
+      void launchEditor(file, message.page).then((ok) =>
+        postToViewer({ type: EMBED_MESSAGE, kind: ok ? 'opened' : 'failed' })
+      );
+    } else if (message.kind === 'save') {
+      if (!appModule) return;
+      pendingChange = appModule.isDirty();
+      void appModule.saveFile();
+    } else if (message.kind === 'dirty?') {
+      postToViewer({
+        type: EMBED_MESSAGE,
+        kind: 'dirty',
+        changed: Boolean(appModule?.isDirty()),
+      });
+    }
+  });
+  postToViewer({ type: EMBED_MESSAGE, kind: 'ready' });
 }
 
 function handleFiles(files: FileList) {
@@ -1080,8 +1154,13 @@ function initializePage() {
   });
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initializePage);
-} else {
+function start() {
   initializePage();
+  if (embedded) setupEmbedded();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', start);
+} else {
+  start();
 }

@@ -1,6 +1,16 @@
 import Tesseract from 'tesseract.js';
-import { PDFDocument, StandardFonts, rgb, PDFFont, degrees } from 'pdf-lib';
+import {
+  PDFDocument,
+  StandardFonts,
+  rgb,
+  PDFFont,
+  degrees,
+  pushGraphicsState,
+  popGraphicsState,
+  concatTransformationMatrix,
+} from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
+import type { PDFPageProxy } from 'pdfjs-dist';
 import { getFontForLanguage } from './font-loader.js';
 import { languageToFontFamily } from '../config/font-mappings.js';
 import { OcrPage, OcrLine } from '@/types';
@@ -13,15 +23,34 @@ import {
 import { getPDFDocument } from './helpers.js';
 import { loadPdfDocument } from './load-pdf-document.js';
 import { createConfiguredTesseractWorker } from './tesseract-runtime.js';
+import { prepareCanvasForOcr, unskewMatrix } from './ocr-preprocess.js';
+import { shownPage } from './shown-page.js';
 
 export interface OcrOptions {
   language: string;
   resolution: number;
+  /**
+   * Always even out the background before recognition. It is also done
+   * on its own when a page's background is grey or uneven.
+   */
   binarize: boolean;
+  /** Straighten tilted pages before recognition (default on). */
+  deskew?: boolean;
   whitelist: string;
   embedFullFonts?: boolean;
   psm?: Tesseract.PSM;
   perPageTimeoutMs?: number;
+  /**
+   * Add the text layer to the document itself, which keeps its bookmarks,
+   * form and properties, instead of building a new one from its pages.
+   */
+  keepDocument?: boolean;
+  /** 0-based pages to recognize; the others stay as they are. */
+  pageIndices?: number[];
+  /** Leave pages alone that already have text to select. */
+  skipPagesWithText?: boolean;
+  /** Stops before the next page, with the signal's reason. */
+  signal?: AbortSignal;
   /**
    * Build pages that hold only the recognized text, drawn visibly line by
    * line, instead of the scan with a hidden text layer. Meant as input for
@@ -42,18 +71,20 @@ export interface OcrResult {
   pdfDoc: PDFDocument;
   fullText: string;
   warnings: OcrWarning[];
+  /** Pages that went through recognition. */
+  recognizedPages: number;
 }
 
-function binarizeCanvas(ctx: CanvasRenderingContext2D) {
-  const imageData = ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height);
-  const data = imageData.data;
-  for (let i = 0; i < data.length; i += 4) {
-    const brightness =
-      0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    const color = brightness > 128 ? 255 : 0;
-    data[i] = data[i + 1] = data[i + 2] = color;
+// A page number or a header added to a scan does not make it a text page.
+const TEXT_PAGE_MIN_CHARS = 50;
+
+async function hasOwnText(page: PDFPageProxy): Promise<boolean> {
+  const content = await page.getTextContent();
+  let chars = 0;
+  for (const item of content.items) {
+    if ('str' in item) chars += item.str.replace(/\s/g, '').length;
   }
-  ctx.putImageData(imageData, 0, 0);
+  return chars >= TEXT_PAGE_MIN_CHARS;
 }
 
 function drawOcrTextLayer(
@@ -233,13 +264,20 @@ export async function performOcr(
     language,
     resolution,
     binarize,
+    deskew,
     whitelist,
     embedFullFonts,
     psm,
     perPageTimeoutMs,
     textOnly,
+    keepDocument,
+    pageIndices,
+    skipPagesWithText,
+    signal,
     onProgress,
   } = options;
+  const wanted = pageIndices ? new Set(pageIndices) : null;
+  let recognizedPages = 0;
   const progress = onProgress || (() => {});
   const pageTimeoutMs = perPageTimeoutMs ?? DEFAULT_PER_PAGE_TIMEOUT_MS;
   const warnings: OcrWarning[] = [];
@@ -268,7 +306,7 @@ export async function performOcr(
 
     const sourcePdfDoc = await loadPdfDocument(pdfBytes);
     const pdf = await getPDFDocument({ data: pdfBytes }).promise;
-    newPdfDoc = await PDFDocument.create();
+    newPdfDoc = keepDocument ? sourcePdfDoc : await PDFDocument.create();
 
     newPdfDoc.registerFontkit(fontkit);
 
@@ -342,8 +380,12 @@ export async function performOcr(
         (i - 1) / pdf.numPages
       );
 
+      signal?.throwIfAborted();
+      if (wanted && !wanted.has(i - 1)) continue;
       const pdfJsPage = await pdf.getPage(i);
       try {
+        if (skipPagesWithText && (await hasOwnText(pdfJsPage))) continue;
+        recognizedPages++;
         const viewport = pdfJsPage.getViewport({ scale: resolution });
 
         const canvas = document.createElement('canvas');
@@ -355,9 +397,12 @@ export async function performOcr(
         await pdfJsPage.render({ canvasContext: context, viewport, canvas })
           .promise;
 
-        if (binarize) {
-          binarizeCanvas(context);
-        }
+        // Recognition runs on the straightened page; the hidden text layer
+        // is turned back by the same angle so it lies over the scan.
+        const { skew } = prepareCanvasForOcr(canvas, {
+          deskew: deskew !== false,
+          forceClean: binarize,
+        });
 
         let pageText = '';
         let pageHocr = '';
@@ -409,21 +454,39 @@ export async function performOcr(
           continue;
         }
 
-        const [copiedPage] = await newPdfDoc.copyPages(sourcePdfDoc, [i - 1]);
-        newPdfDoc.addPage(copiedPage);
+        let outPage: ReturnType<typeof newPdfDoc.addPage>;
+        if (keepDocument) {
+          outPage = newPdfDoc.getPage(i - 1);
+        } else {
+          const [copied] = await newPdfDoc.copyPages(sourcePdfDoc, [i - 1]);
+          outPage = newPdfDoc.addPage(copied);
+        }
 
         if (pageHocr) {
           const ocrPage = parseHocrDocument(pageHocr);
-          const pdfPageWidth = copiedPage.getWidth();
-          const pdfPageHeight = copiedPage.getHeight();
-          scaleOcrPageToPdfPoints(ocrPage, pdfPageWidth, pdfPageHeight);
+          // Recognition saw the page as shown: turned by its /Rotate and cut
+          // to its crop box. The layer is drawn in that view, then placed.
+          const shown = shownPage(pdfJsPage.rotate, pdfJsPage.view);
+          scaleOcrPageToPdfPoints(ocrPage, shown.width, shown.height);
+          outPage.pushOperators(
+            pushGraphicsState(),
+            concatTransformationMatrix(...shown.toPage)
+          );
+          if (skew) {
+            outPage.pushOperators(
+              concatTransformationMatrix(
+                ...unskewMatrix(skew, shown.width, shown.height)
+              )
+            );
+          }
           const drawStats = drawOcrTextLayer(
-            copiedPage,
+            outPage,
             ocrPage,
-            pdfPageHeight,
+            shown.height,
             primaryFont,
             latinFont
           );
+          outPage.pushOperators(popGraphicsState());
           if (drawStats.droppedWords > 0 || drawStats.droppedSpaces > 0) {
             warnings.push({
               page: i,
@@ -460,5 +523,6 @@ export async function performOcr(
     pdfDoc: newPdfDoc,
     fullText,
     warnings,
+    recognizedPages,
   };
 }

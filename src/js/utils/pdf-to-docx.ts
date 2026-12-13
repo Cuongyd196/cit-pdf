@@ -36,7 +36,7 @@ export async function hasText(file: Blob): Promise<boolean> {
 
 // Vietnamese and English, limited to what this build offers. English goes
 // last: put first, it costs Vietnamese capitals their diacritics.
-function ocrLanguages(): string {
+export function ocrLanguages(): string {
   const available = resolveConfiguredTesseractAvailableLanguages();
   const wanted = ['vie', 'eng'].filter(
     (code) => !available || available.includes(code)
