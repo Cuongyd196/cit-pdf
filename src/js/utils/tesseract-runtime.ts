@@ -92,14 +92,28 @@ export function getIncompleteTesseractOverrideKeys(
   });
 }
 
+/**
+ * Engine options a caller may need on top of the asset configuration.
+ * Orientation detection (worker.detect) only exists in the legacy engine
+ * and its language data, so it asks for both.
+ */
+export interface TesseractEngineOptions {
+  legacyCore?: boolean;
+  legacyLang?: boolean;
+}
+
 export function buildTesseractWorkerOptions(
   logger?: TesseractWorkerOptions['logger'],
-  env: TesseractAssetEnv = getDefaultTesseractAssetEnv()
+  env: TesseractAssetEnv = getDefaultTesseractAssetEnv(),
+  engineOptions?: TesseractEngineOptions
 ): TesseractWorkerOptions {
   const config = resolveTesseractAssetConfig(env);
 
   if (!hasConfiguredTesseractOverrides(config)) {
-    return logger ? { logger } : {};
+    return {
+      ...(logger ? { logger } : {}),
+      ...(engineOptions ?? {}),
+    };
   }
 
   if (!hasCompleteTesseractOverrides(config)) {
@@ -115,6 +129,7 @@ export function buildTesseractWorkerOptions(
     corePath: config.corePath,
     langPath: config.langPath,
     gzip: true,
+    ...(engineOptions ?? {}),
   };
 }
 
@@ -122,18 +137,19 @@ export async function createConfiguredTesseractWorker(
   language: string,
   oem: Tesseract.OEM,
   logger?: TesseractWorkerOptions['logger'],
-  env: TesseractAssetEnv = getDefaultTesseractAssetEnv()
+  env: TesseractAssetEnv = getDefaultTesseractAssetEnv(),
+  engineOptions?: TesseractEngineOptions
 ): Promise<TesseractWorker> {
   assertTesseractLanguagesAvailable(language, env);
 
   if (typeof __DESKTOP__ !== 'undefined' && __DESKTOP__) {
-    return createDesktopTesseractWorker(language, oem, logger);
+    return createDesktopTesseractWorker(language, oem, logger, engineOptions);
   }
 
   return Tesseract.createWorker(
     language,
     oem,
-    buildTesseractWorkerOptions(logger, env)
+    buildTesseractWorkerOptions(logger, env, engineOptions)
   );
 }
 
@@ -144,7 +160,8 @@ export async function createConfiguredTesseractWorker(
 async function createDesktopTesseractWorker(
   language: string,
   oem: Tesseract.OEM,
-  logger?: TesseractWorkerOptions['logger']
+  logger?: TesseractWorkerOptions['logger'],
+  engineOptions?: TesseractEngineOptions
 ): Promise<TesseractWorker> {
   const packs = language
     .split('+')
@@ -157,5 +174,6 @@ async function createDesktopTesseractWorker(
     corePath: '/modules/ocr',
     langPath: '/modules/ocr-lang',
     gzip: true,
+    ...(engineOptions ?? {}),
   });
 }

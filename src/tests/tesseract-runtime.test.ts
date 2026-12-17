@@ -91,6 +91,38 @@ describe('tesseract-runtime', () => {
     });
   });
 
+  it('passes legacy engine options through for orientation detection', async () => {
+    createWorker.mockResolvedValue({ id: 'worker' });
+
+    await createConfiguredTesseractWorker(
+      'osd',
+      0,
+      undefined,
+      {},
+      {
+        legacyCore: true,
+        legacyLang: true,
+      }
+    );
+
+    expect(createWorker).toHaveBeenCalledWith('osd', 0, {
+      legacyCore: true,
+      legacyLang: true,
+    });
+    expect(
+      buildTesseractWorkerOptions(
+        undefined,
+        {
+          VITE_TESSERACT_WORKER_URL:
+            'https://internal.example.com/ocr/worker.min.js',
+          VITE_TESSERACT_CORE_URL: 'https://internal.example.com/ocr/core',
+          VITE_TESSERACT_LANG_URL: 'https://internal.example.com/ocr/lang-data',
+        },
+        { legacyCore: true, legacyLang: true }
+      )
+    ).toMatchObject({ legacyCore: true, legacyLang: true, gzip: true });
+  });
+
   it('filters OCR language entries when the build restricts bundled languages', () => {
     expect(
       getAvailableTesseractLanguageEntries({
