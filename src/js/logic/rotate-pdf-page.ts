@@ -10,6 +10,10 @@ import { rotatePdfPages } from '../utils/pdf-operations.js';
 import { loadPdfWithPasswordPrompt } from '../utils/password-prompt.js';
 import * as pdfjsLib from 'pdfjs-dist';
 import { loadPdfDocument } from '../utils/load-pdf-document.js';
+import {
+  detectPageOrientations,
+  summarizeOrientationResults,
+} from '../utils/auto-rotate.js';
 import '../utils/setup-pdf-worker.js';
 
 interface RotateState {
@@ -265,6 +269,60 @@ async function applyRotations() {
   }
 }
 
+async function autoRotate() {
+  if (!pageState.pdfJsDoc || !pageState.file) {
+    showAlert('Error', 'Please upload a PDF first.');
+    return;
+  }
+
+  showLoader('Detecting page orientation...', 0);
+  try {
+    const results = await detectPageOrientations(pageState.pdfJsDoc, {
+      onProgress: function (message, percent) {
+        showLoader(message, percent);
+      },
+    });
+
+    // Detection reads the pages as they are currently displayed, so its
+    // correction replaces any rotation already dialled in by hand.
+    // Pages it could not judge keep whatever rotation they had.
+    for (const result of results) {
+      if (result.correctionDegrees !== null) {
+        pageState.rotations[result.pageIndex] = result.correctionDegrees;
+      }
+    }
+    updateAllRotationDisplays();
+
+    const summary = summarizeOrientationResults(results);
+    const lines: string[] = [];
+    if (summary.rotatedPages.length > 0) {
+      lines.push(
+        `Pre-filled a rotation for page(s) ${summary.rotatedPages.join(', ')}.`
+      );
+    }
+    if (summary.uprightPages.length > 0) {
+      lines.push(
+        `${summary.uprightPages.length} page(s) already upright: ${summary.uprightPages.join(', ')}.`
+      );
+    }
+    if (summary.skippedPages.length > 0) {
+      lines.push(
+        `Could not detect the orientation of page(s) ${summary.skippedPages.join(', ')}; ` +
+          'they were left unchanged, please check them by hand.'
+      );
+    }
+    lines.push(
+      'Review the thumbnails, adjust any page if needed, then click Apply Rotations.'
+    );
+    showAlert('Auto-rotate', lines.join(' '), 'success');
+  } catch (e) {
+    console.error(e);
+    showAlert('Error', 'Could not detect page orientation.');
+  } finally {
+    hideLoader();
+  }
+}
+
 function handleFileSelect(files: FileList | null) {
   if (files && files.length > 0) {
     const file = files[0];
@@ -285,6 +343,7 @@ document.addEventListener('DOMContentLoaded', function () {
   const backBtn = document.getElementById('back-to-tools');
   const rotateAllLeft = document.getElementById('rotate-all-left');
   const rotateAllRight = document.getElementById('rotate-all-right');
+  const autoRotateBtn = document.getElementById('auto-rotate');
 
   if (backBtn) {
     backBtn.addEventListener('click', function () {
@@ -308,6 +367,10 @@ document.addEventListener('DOMContentLoaded', function () {
       }
       updateAllRotationDisplays();
     });
+  }
+
+  if (autoRotateBtn) {
+    autoRotateBtn.addEventListener('click', autoRotate);
   }
 
   if (fileInput && dropZone) {

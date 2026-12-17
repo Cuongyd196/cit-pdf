@@ -176,6 +176,14 @@
                 >
                   <i data-lucide="rotate-cw" class="w-4 h-4"></i> Right
                 </button>
+                <button
+                  id="auto-rotate"
+                  class="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-sm border border-indigo-500"
+                  title="Detect each page's orientation and pre-fill its rotation"
+                >
+                  <i data-lucide="wand-sparkles" class="w-4 h-4"></i>
+                  Auto-rotate
+                </button>
               </div>
             </div>
           </div>
@@ -356,6 +364,21 @@
             buttons, so a single sideways scan in a 40-page file can be fixed on
             its own. The buttons at the top rotate every page at once when the
             whole document is the wrong way up.
+          </p>
+        </details>
+        <details class="faq-d">
+          <summary class="faq-d-q">
+            Can the tool work out which pages are sideways by itself?
+            <i data-lucide="plus" class="faq-d-icon"></i>
+          </summary>
+          <p class="faq-d-a">
+            Yes. Click Auto-rotate after uploading and it detects each page's
+            orientation from the direction of the page's own text, or, for
+            scanned pages with no text, by reading the page image on your
+            device. It then pre-fills the rotation on the thumbnails. Nothing is
+            saved until you review the result and click Apply Rotations, and any
+            page it cannot judge is named in the summary and left for you to
+            turn by hand.
           </p>
         </details>
         <details class="faq-d">
